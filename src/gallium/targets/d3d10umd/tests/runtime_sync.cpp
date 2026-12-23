@@ -106,16 +106,16 @@ static void init()
       *out = reinterpret_cast<pipe_fence_handle *>(&fences[imports - 1]);
    };
    auto &cb = device.KTCallbacks;
-   cb.pfnCreateContextVirtualCb = [](HANDLE d, D3DDDICB_CREATECONTEXTVIRTUAL *args) -> HRESULT {
+   cb.pfnCreateContextVirtualCb = [](HANDLE d, D3DDDICB_CREATECONTEXTVIRTUAL *args) APIENTRY -> HRESULT {
       CHECK(d == rt_device && args->EngineAffinity == 1 && !contexts);
       args->hContext = rt_context; ++contexts; return S_OK;
    };
-   cb.pfnDestroyContextCb = [](HANDLE d, const D3DDDICB_DESTROYCONTEXT *args) -> HRESULT {
+   cb.pfnDestroyContextCb = [](HANDLE d, const D3DDDICB_DESTROYCONTEXT *args) APIENTRY -> HRESULT {
       CHECK(d == rt_device && args->hContext == rt_context && contexts == 1);
       CHECK(!live_objects && !bridge.prepare);
       --contexts; return S_OK;
    };
-   cb.pfnCreateSynchronizationObject2Cb = [](HANDLE d, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *args) -> HRESULT {
+   cb.pfnCreateSynchronizationObject2Cb = [](HANDLE d, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *args) APIENTRY -> HRESULT {
       ++creates;
       CHECK(d == rt_device && args->Info.Type == D3DDDI_MONITORED_FENCE);
       CHECK(args->Info.Flags.Shared && args->Info.Flags.NtSecuritySharing);
@@ -124,17 +124,17 @@ static void init()
       if (creates == fail_create) return E_OUTOFMEMORY;
       args->hSyncObject = 0x80 + creates; ++live_objects; return S_OK;
    };
-   cb.pfnDestroySynchronizationObjectCb = [](HANDLE d, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *args) -> HRESULT {
+   cb.pfnDestroySynchronizationObjectCb = [](HANDLE d, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *args) APIENTRY -> HRESULT {
       CHECK(d == rt_device && args->hSyncObject >= 0x81 && args->hSyncObject <= 0x82 && live_objects);
       CHECK(!fences[args->hSyncObject - 0x81].refs);
       --live_objects; return S_OK;
    };
-   cb.pfnSignalSynchronizationObjectFromGpuCb = [](HANDLE d, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU *args) -> HRESULT {
+   cb.pfnSignalSynchronizationObjectFromGpuCb = [](HANDLE d, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU *args) APIENTRY -> HRESULT {
       CHECK(d == rt_device && args->hContext == rt_context && args->ObjectCount == 1);
       CHECK(args->ObjectHandleArray[0] == 0x81 && args->MonitoredFenceValueArray[0] == value);
       ++signals; return fail_signal ? E_FAIL : S_OK;
    };
-   cb.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE d, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *args) -> HRESULT {
+   cb.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE d, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *args) APIENTRY -> HRESULT {
       CHECK(d == rt_device && args->hContext == rt_context && args->ObjectCount == 1);
       CHECK(args->ObjectHandleArray[0] == 0x82 && args->MonitoredFenceValueArray[0] == value);
       CHECK(signals > waits && !fail_signal && !fail_submit);

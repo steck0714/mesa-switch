@@ -521,9 +521,6 @@ nvkmd_mem_map(struct nvkmd_mem *mem, struct vk_object_base *log_obj,
       if (result == VK_SUCCESS)
          mem->map_cnt++;
 
-      if (result == VK_SUCCESS)
-         mem->map_cnt++;
-
       simple_mtx_unlock(&mem->map_mutex);
 
       if (result != VK_SUCCESS)

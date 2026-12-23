@@ -153,22 +153,22 @@ int main()
    cb.pfnAllocateCb = allocate; cb.pfnDeallocateCb = deallocate;
    cb.pfnCreatePagingQueueCb = create_queue; cb.pfnDestroyPagingQueueCb = destroy_queue;
    cb.pfnMakeResidentCb = resident;
-   cb.pfnSetDisplayModeCb = [](HANDLE, D3DDDICB_SETDISPLAYMODE *) -> HRESULT { return S_OK; };
-   cb.pfnWaitForSynchronizationObjectFromCpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *) -> HRESULT { CHECK(false); return E_FAIL; };
-   cb.pfnMapGpuVirtualAddressCb = [](HANDLE d, D3DDDI_MAPGPUVIRTUALADDRESS *m) -> HRESULT {
+   cb.pfnSetDisplayModeCb = [](HANDLE, D3DDDICB_SETDISPLAYMODE *) APIENTRY -> HRESULT { return S_OK; };
+   cb.pfnWaitForSynchronizationObjectFromCpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *) APIENTRY -> HRESULT { CHECK(false); return E_FAIL; };
+   cb.pfnMapGpuVirtualAddressCb = [](HANDLE d, D3DDDI_MAPGPUVIRTUALADDRESS *m) APIENTRY -> HRESULT {
       CHECK(d == rt_device && m->hAllocation == 0x50 + creating);
       CHECK(m->BaseAddress == mapping_address(creating) && !m->OffsetInPages && m->SizeInPages == 900);
       m->VirtualAddress = m->BaseAddress;
       return S_OK;
    };
-   cb.pfnFreeGpuVirtualAddressCb = [](HANDLE d, const D3DDDICB_FREEGPUVIRTUALADDRESS *f) -> HRESULT {
+   cb.pfnFreeGpuVirtualAddressCb = [](HANDLE d, const D3DDDICB_FREEGPUVIRTUALADDRESS *f) APIENTRY -> HRESULT {
       CHECK(GetCurrentThreadId() == ddi_thread);
       CHECK(d == rt_device && f->BaseAddress == mapping_address(expected[destroying]) && f->Size == 0x400000);
       ++freed_mappings;
       return S_OK;
    };
-   cb.pfnLock2Cb = [](HANDLE, D3DDDICB_LOCK2 *) -> HRESULT { CHECK(false); return E_FAIL; };
-   cb.pfnUnlock2Cb = [](HANDLE, const D3DDDICB_UNLOCK2 *) -> HRESULT { CHECK(false); return E_FAIL; };
+   cb.pfnLock2Cb = [](HANDLE, D3DDDICB_LOCK2 *) APIENTRY -> HRESULT { CHECK(false); return E_FAIL; };
+   cb.pfnUnlock2Cb = [](HANDLE, const D3DDDICB_UNLOCK2 *) APIENTRY -> HRESULT { CHECK(false); return E_FAIL; };
    D3D10DDI_HDEVICE hdevice = {&device};
    D3D10DDI_MIPINFO mip = {}; mip.TexelWidth = 720; mip.TexelHeight = 1280; mip.TexelDepth = 1;
    DXGI_DDI_PRIMARY_DESC primary = {}; primary.ModeDesc.Width = 720; primary.ModeDesc.Height = 1280;
