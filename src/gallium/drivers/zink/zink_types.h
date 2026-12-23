@@ -197,6 +197,7 @@ extern enum zink_descriptor_mode zink_descriptor_mode;
 enum zink_descriptor_size_index {
    ZDS_INDEX_UBO,
    ZDS_INDEX_COMBINED_SAMPLER,
+   ZDS_INDEX_SAMPLED_IMAGE,
    ZDS_INDEX_UNIFORM_TEXELS,
    ZDS_INDEX_SAMPLER,
    ZDS_INDEX_STORAGE_BUFFER,
@@ -210,6 +211,7 @@ enum zink_descriptor_size_index_compact {
    ZDS_INDEX_COMP_UBO,
    ZDS_INDEX_COMP_STORAGE_BUFFER,
    ZDS_INDEX_COMP_COMBINED_SAMPLER,
+   ZDS_INDEX_COMP_SAMPLED_IMAGE,
    ZDS_INDEX_COMP_UNIFORM_TEXELS,
    ZDS_INDEX_COMP_SAMPLER,
    ZDS_INDEX_COMP_STORAGE_IMAGE,
@@ -296,6 +298,7 @@ struct zink_tc_fence {
    struct zink_fence *fence;
    /* for use with semaphore/imported fences */
    VkSemaphore sem;
+   bool is_timeline;
 };
 
 /* a fence is actually a zink_batch_state, but these are split out for logical consistency */
@@ -432,7 +435,8 @@ struct zink_descriptor_pool_key {
    unsigned use_count;
    unsigned num_type_sizes;
    unsigned id;
-   VkDescriptorPoolSize sizes[4];
+   /* Combined/image/sampler/texel descriptors plus compact storage types. */
+   VkDescriptorPoolSize sizes[6];
    struct zink_descriptor_layout_key *layout;
 };
 
@@ -1323,6 +1327,7 @@ struct zink_resource_object {
    bool immutable_handle;
 
    struct pipe_clientptr_heap *clientptr_heap;
+   bool is_wddm_allocation;
 };
 
 /* "gfx" includes mesh here */
@@ -1829,6 +1834,9 @@ struct zink_context {
    pipe_draw_mesh_tasks_func draw_mesh_tasks[2]; //batch changed
 
    struct pipe_device_reset_callback reset;
+
+   struct pipe_submission_sync submission_sync;
+   uint64_t submission_sync_value;
 
    struct util_queue_fence unsync_fence; //unsigned during unsync recording (blocks flush ops)
    struct util_queue_fence flush_fence; //unsigned during flush (blocks unsync ops)

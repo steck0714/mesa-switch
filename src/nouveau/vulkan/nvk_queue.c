@@ -85,6 +85,29 @@ nvk_queue_heap_state_init(struct nvk_queue_heap_state *qhs)
    memset(qhs, 0, sizeof(*qhs));
 }
 
+#ifdef _WIN32
+struct nvk_retired_slm {
+   struct list_head link;
+   struct nvkmd_mem *mem;
+   uint64_t time_point;
+};
+
+static void
+nvk_queue_release_slm(struct nvk_device *dev,
+                      struct nvk_queue_slm_state *qss,
+                      uint64_t completed)
+{
+   list_for_each_entry_safe(struct nvk_retired_slm, slm, &qss->retired_slm, link) {
+      if (slm->time_point > completed)
+         break;
+
+      list_del(&slm->link);
+      nvkmd_mem_unref(slm->mem);
+      vk_free(&dev->vk.alloc, slm);
+   }
+}
+#endif
+
 static void
 nvk_queue_heap_state_finish(struct nvk_device *dev,
                             struct nvk_queue_heap_state *qhs)
@@ -229,12 +252,18 @@ nvk_queue_slm_state_init(struct nvk_queue_slm_state *qss)
    /* Set something bogus to force it to flush on the first set */
    qss->bytes_per_warp = -1;
    qss->bytes_per_tpc = -1;
+#ifdef _WIN32
+   list_inithead(&qss->retired_slm);
+#endif
 }
 
 static void
 nvk_queue_slm_state_finish(struct nvk_device *dev,
                            struct nvk_queue_slm_state *qss)
 {
+#ifdef _WIN32
+   nvk_queue_release_slm(dev, qss, UINT64_MAX);
+#endif
    if (qss->mem)
       nvkmd_mem_unref(qss->mem);
 }
@@ -245,6 +274,17 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
 {
    struct nvk_device *dev = nvk_queue_device(queue);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
+#ifdef _WIN32
+   if (!list_is_empty(&qss->retired_slm)) {
+      uint64_t completed;
+      VkResult result = vk_sync_get_value(&dev->vk, queue->push_stream.sync,
+                                          &completed);
+      if (result != VK_SUCCESS)
+         return result;
+      nvk_queue_release_slm(dev, qss, completed);
+   }
+#endif
 
    struct nvkmd_mem *mem;
    uint32_t bytes_per_warp, bytes_per_tpc;
@@ -275,7 +315,22 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
          return result;
       }
 #endif
+#ifdef _WIN32
+      struct nvk_retired_slm *old = vk_alloc(&dev->vk.alloc, sizeof(*old), 8,
+                                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!old) {
+         if (mem)
+            nvkmd_mem_unref(mem);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* The state push signals this point after earlier SLM users. */
+      old->mem = qss->mem;
+      old->time_point = queue->push_stream.next_time_point;
+      list_addtail(&old->link, &qss->retired_slm);
+#else
       nvkmd_mem_unref(qss->mem);
+#endif
    }
    qss->mem = mem;
    qss->bytes_per_warp = bytes_per_warp;
@@ -658,6 +713,11 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
                 nvk_queue_subchannels_from_engines(queue->engines));
    struct nv_push *p = &push;
 
+#ifdef _WIN32
+   if (queue->engines & NVKMD_ENGINE_COPY)
+      nvk_push_bind_copy(p, pdev->info.cls_copy);
+#endif
+
    /* M2MF state */
    if (pdev->info.cls_m2mf <= FERMI_MEMORY_TO_MEMORY_FORMAT_A) {
       /* we absolutely do not support Fermi, but if somebody wants to toy
@@ -695,6 +755,11 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
    }
 
    result = nvk_queue_push(queue, &push);
+#ifdef _WIN32
+   /* The KMD admits later MME calls after this context's upload retires. */
+   if (result == VK_SUCCESS && (queue->engines & NVKMD_ENGINE_3D))
+      result = nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
+#endif
 #ifdef __SWITCH__
    if (result == VK_SUCCESS && zbc_programmed)
       nvk_queue_commit_zbc_state(queue, &zbc_state);
@@ -947,12 +1012,12 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
       nvk_upload_queue_sync(dev, &dev->upload);
       nvkmd_mem_unref(queue->draw_cb0);
    }
-   nvk_queue_slm_state_finish(dev, &queue->slm_state);
-   nvk_queue_heap_state_finish(dev, &queue->heap_state);
    if (queue->bind_ctx != NULL)
       nvkmd_ctx_destroy(queue->bind_ctx);
    if (queue->exec_ctx != NULL)
       nvkmd_ctx_destroy(queue->exec_ctx);
+   nvk_queue_slm_state_finish(dev, &queue->slm_state);
+   nvk_queue_heap_state_finish(dev, &queue->heap_state);
    vk_queue_finish(&queue->vk);
    vk_free(&dev->vk.alloc, queue);
 #endif

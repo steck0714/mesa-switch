@@ -114,6 +114,12 @@ if with_platform_switch
     'nvkmd/switch/nvkmd_switch_dev.c',
     'nvkmd/switch/nvkmd_switch_pdev.c',
   )
+elif with_platform_windows
+  nvk_files += files(
+    'nvkmd/windows/nvkmd_windows.c',
+    'nvkmd/windows/nvkmd_windows_queue.c',
+    'nvkmd/windows/kmt.c',
+  )
 else
   nvk_files += files(
     'nvkmd/nouveau/nvkmd_nouveau.h',
@@ -424,8 +430,21 @@ if host_machine.system() == 'horizon'
     requires_private : ['libelf', 'expat', 'zlib', 'libzstd'],
   )
 else
+  nvk_shared_kwargs = {}
+  if with_platform_windows
+    nvk_kmt_object = get_option('nvk-windows-kmt-object')
+    if nvk_kmt_object == ''
+      error('Build the Windows SDK KMT bridge with src/nouveau/vulkan/nvkmd/windows/build_icd.py')
+    endif
+    nvk_shared_kwargs += {
+      'vs_module_defs' : 'nvkmd/windows/nvk_windows.def',
+      'objects' : files(nvk_kmt_object),
+      'dependencies' : cc.find_library('gdi32'),
+    }
+  endif
   libvulkan_nouveau = shared_library(
     'vulkan_nouveau',
+    kwargs : nvk_shared_kwargs,
     link_whole : [libnvk],
     link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
     gnu_symbol_visibility : 'hidden',
@@ -470,6 +489,15 @@ _dev_icd = custom_target(
 )
 
 devenv.append('VK_DRIVER_FILES', _dev_icd.full_path())
+
+if with_tests and with_platform_windows
+  test('nvk_win32_sync', executable('test-nvk-win32-sync',
+    'nvkmd/windows/test-win32-sync.c',
+    include_directories : [inc_include, inc_src, include_directories('.')],
+    dependencies : nvk_deps,
+    link_with : libnvk,
+    link_args : ld_args_gc_sections), suite : ['nouveau'])
+endif
 
 if with_tests and not with_platform_android
   test(
