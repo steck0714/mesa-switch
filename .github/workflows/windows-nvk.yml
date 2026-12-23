@@ -162,9 +162,82 @@ jobs:
             echo "::error title=build log::$text"
           fi
 
+  tgd3d:
+    name: tgd3d UMD (cross build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config flex bison glslang-tools \
+            python3-mako python3-yaml python3-packaging
+          pipx install --force meson
+      - name: Install LLVM-MinGW
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/llvm-mingw.tar.xz" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_TAG/$LLVM_MINGW.tar.xz"
+          tar xf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP"
+          echo "TC=$RUNNER_TEMP/$LLVM_MINGW" >> "$GITHUB_ENV"
+      - name: Fetch SDK and WDK headers from NuGet
+        run: |
+          fetch() {
+            base="https://api.nuget.org/v3-flatcontainer/$1"
+            version=$(curl -fsSL "$base/index.json" | python3 -c 'import json,sys
+          v=[x for x in json.load(sys.stdin)["versions"] if x.startswith("10.0.26100.") and "-" not in x]
+          print(max(v,key=lambda x:[int(n) for n in x.split(".")]))')
+            echo "$1 $version"
+            curl -fsSL -o "$RUNNER_TEMP/$2.nupkg" "$base/$version/$1.$version.nupkg"
+            unzip -q -o "$RUNNER_TEMP/$2.nupkg" 'c/Include/*' -d "$RUNNER_TEMP/$2"
+            inc=$(ls -d "$RUNNER_TEMP/$2"/c/Include/*/ | head -1)
+            echo "$3=${inc%/}" >> "$GITHUB_ENV"
+          }
+          fetch microsoft.windows.sdk.cpp sdk SDK_INCLUDE
+          fetch microsoft.windows.wdk.x64 wdk WDK_INCLUDE
+      - name: Build
+        run: |
+          bin="$TC/bin"
+          cat > "$RUNNER_TEMP/tgd3d.ini" <<INI
+          [binaries]
+          c = '$bin/aarch64-w64-mingw32-clang'
+          cpp = '$bin/aarch64-w64-mingw32-clang++'
+          ar = '$bin/llvm-ar'
+          strip = '$bin/llvm-strip'
+          windres = '$bin/aarch64-w64-mingw32-windres'
+          [properties]
+          needs_exe_wrapper = true
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          INI
+          set -o pipefail
+          python3 tegra-x1-wddm/tools/build_tgd3d.py --out "$RUNNER_TEMP/tgd3d" \
+            --work-dir "$RUNNER_TEMP/tgd3d-work" --cross-file "$RUNNER_TEMP/tgd3d.ini" \
+            --sdk-include "$SDK_INCLUDE" --wdk-include "$WDK_INCLUDE" 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tgd3d-windows-arm64
+          path: |
+            ${{ runner.temp }}/tgd3d/*.dll
+            ${{ runner.temp }}/tgd3d/*.exe
+            ${{ runner.temp }}/tgd3d/manifest.json
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: |
+          log=build.log
+          if [ -s "$log" ]; then
+            text=$( { grep -E 'FAILED|error|ERROR|undefined symbol|not found' "$log" | head -30; tail -8 "$log"; } | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=tgd3d build log::$text"
+          fi
+
   load:
     name: Load DLL on Windows ARM64
-    needs: icd
+    needs: [icd, tgd3d]
     runs-on: windows-11-arm
     timeout-minutes: 15
     steps:
@@ -188,3 +261,20 @@ jobs:
           if ([W.K]::GetProcAddress($module, 'vk_icdGetInstanceProcAddr') -eq [IntPtr]::Zero) {
             Write-Host '::error::vk_icdGetInstanceProcAddr missing'; exit 1
           }
+      - uses: actions/download-artifact@v4
+        with:
+          name: tgd3d-windows-arm64
+          path: tgd3d
+      - name: Run tgd3d contract tests
+        shell: pwsh
+        run: |
+          $log = & .\tgd3d\tgd3d-contracts.exe 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $log
+          if ($code) {
+            $text = ($log -split "`r?`n" | Select-Object -Last 20) -join '%0A'
+            Write-Host "::error title=tgd3d-contracts exit $code::$text"
+            exit 1
+          }
+          $tail = ($log -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 5) -join '%0A'
+          Write-Host "::notice title=tgd3d-contracts passed::$tail"
