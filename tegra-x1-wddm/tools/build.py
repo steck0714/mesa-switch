@@ -324,7 +324,7 @@ windows_abi = root.parent / "src/nouveau/vulkan/nvkmd/windows"
 flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/kernel",
          "/GS-", "/Gy", "/Zl", "/O2", "/W4", "/WX", "/std:c11",
          "/clang:-ffreestanding", "-Wno-microsoft-anon-tag", "-Wno-pragma-pack",
-         "-Wno-ignored-pragma-intrinsic", "-Wno-nonportable-include-path",
+         "-Wno-ignored-pragma-intrinsic", "-Wno-nonportable-include-path", "-Wno-unknown-warning-option",
          "/D_ARM64_", "/DARM64", "/D_WIN64", "/D_WIN32_WINNT=0x0A00",
          "/DNTDDI_VERSION=0x0A00000C", "/DNDEBUG",
          f"/DTG_GPU_RENDER_KHZ={args.render_gpu_khz}",
