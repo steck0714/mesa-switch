@@ -1,0 +1,190 @@
+name: Build Windows ARM64 NVK
+
+on:
+  push:
+    branches: [ woa ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLVM_MINGW: llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64
+  LLVM_MINGW_TAG: '20261215'
+
+jobs:
+  kmt:
+    name: KMT bridge (Windows SDK)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        shell: pwsh
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory |
+            Where-Object { Test-Path "$($_.FullName)\shared\d3dkmthk.h" } |
+            Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          if (-not $sdk) { throw 'No Windows SDK with d3dkmthk.h' }
+          $win = 'src/nouveau/vulkan/nvkmd/windows'
+          New-Item -ItemType Directory -Force out | Out-Null
+          $flags = @('--target=aarch64-pc-windows-msvc', '/c', '/std:c11', '/W4', '/WX',
+            '-Wno-nonportable-include-path', '/D_ARM64_', "/imsvc$($sdk.FullName)\um",
+            "/imsvc$($sdk.FullName)\shared")
+          function Invoke-Cc([string]$name, [string[]]$extra, [string]$source) {
+            $log = & clang-cl @flags @extra "/Foout\$name" -- "$win/$source" 2>&1 | Out-String
+            Write-Host $log
+            if ($LASTEXITCODE) {
+              $text = ($log -split "`r?`n" | Select-String 'error' | Select-Object -First 20) -join '%0A'
+              Write-Host "::error title=clang-cl $source::$text"
+              exit 1
+            }
+          }
+          Invoke-Cc 'kmt-sdk.obj' @() 'test-kmt-sdk.c'
+          Invoke-Cc 'kmt-native.obj' @('/O2', '/Gy', '/GS-', '/Zl') 'kmt_native.c'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmt-native
+          path: out/kmt-native.obj
+          if-no-files-found: error
+
+  icd:
+    name: ICD DLL (cross build)
+    needs: kmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kmt-native
+          path: ${{ runner.temp }}/kmt
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config flex bison glslang-tools spirv-tools \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclang-common-18-dev \
+            libclc-18-dev llvm-spirv-18 libllvmspirvlib-18-dev \
+            libelf-dev libexpat1-dev libzstd-dev zlib1g-dev libdrm-dev
+          pipx install --force meson
+          sudo apt-get install -y python3-mako python3-yaml python3-packaging
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 libclang1-22 libclang-common-22-dev
+      - name: Install Rust tools
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-pc-windows-gnullvm
+          rustup default stable
+          cargo install --locked bindgen-cli cbindgen
+      - name: Install LLVM-MinGW
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/llvm-mingw.tar.xz" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_TAG/$LLVM_MINGW.tar.xz"
+          tar xf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP"
+          echo "TC=$RUNNER_TEMP/$LLVM_MINGW" >> "$GITHUB_ENV"
+      - name: Build host tools
+        run: |
+          meson setup build-native --buildtype=release \
+            -Dvulkan-drivers= -Dgallium-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled \
+            -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=enabled \
+            -Dmesa-clc=enabled -Dmesa-clc-bundle-headers=enabled \
+            -Dprecomp-compiler=enabled -Dinstall-mesa-clc=true
+          ninja -C build-native src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2
+          echo "$PWD/build-native/src/compiler/clc" >> "$GITHUB_PATH"
+          echo "$PWD/build-native/src/compiler/spirv" >> "$GITHUB_PATH"
+      - name: Configure
+        env:
+          LIBCLANG_PATH: /usr/lib/llvm-22/lib
+          CLANG_PATH: /usr/lib/llvm-22/bin/clang
+        run: |
+          bin="$TC/bin"
+          builtin_headers=$(echo "$TC"/lib/clang/*/include)
+          cat > cross.ini <<INI
+          [binaries]
+          c = '$bin/aarch64-w64-mingw32-clang'
+          cpp = '$bin/aarch64-w64-mingw32-clang++'
+          ar = '$bin/llvm-ar'
+          strip = '$bin/llvm-strip'
+          windres = '$bin/aarch64-w64-mingw32-windres'
+          rust = ['rustc', '--target=aarch64-pc-windows-gnullvm', '-Clinker=$bin/aarch64-w64-mingw32-clang']
+          [properties]
+          needs_exe_wrapper = true
+          bindgen_clang_arguments = ['--target=aarch64-w64-windows-gnu', '--sysroot=$TC/aarch64-w64-mingw32', '-isystem', '$TC/generic-w64-mingw32/include', '-idirafter', '$builtin_headers']
+          [built-in options]
+          cpp_link_args = ['-static']
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          INI
+          meson setup build-arm64 --cross-file cross.ini --buildtype=release \
+            -Dplatforms=windows -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dtgd3d=disabled \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled \
+            -Dopengl=false -Dllvm=disabled -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled \
+            -Dshader-cache=enabled -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled \
+            -Dbuild-tests=false -Dmesa-clc=system -Dprecomp-compiler=system \
+            -Dnvk-build-id="$GITHUB_SHA" \
+            -Dnvk-windows-kmt-object="$RUNNER_TEMP/kmt/kmt-native.obj"
+      - name: Build
+        env:
+          LIBCLANG_PATH: /usr/lib/llvm-22/lib
+          CLANG_PATH: /usr/lib/llvm-22/bin/clang
+        run: |
+          set -o pipefail
+          ninja -C build-arm64 src/nouveau/vulkan/libvulkan_nouveau.dll 2>&1 | tee build.log
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build-arm64/src/nouveau/vulkan/libvulkan_nouveau.dll dist/
+          printf '%s\n' '{"file_format_version": "1.0.0", "ICD": {"library_path": ".\\libvulkan_nouveau.dll", "api_version": "1.4.0"}}' > dist/nvk_windows_icd.json
+          "$TC/bin/llvm-readobj" --file-headers --coff-exports dist/libvulkan_nouveau.dll | tee exports.txt
+          grep -q IMAGE_FILE_MACHINE_ARM64 exports.txt
+          grep -q vk_icdGetInstanceProcAddr exports.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nvk-windows-arm64
+          path: dist/
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: |
+          log=build.log
+          [ -s "$log" ] || log=$(ls -t build-arm64/meson-logs/meson-log.txt build-native/meson-logs/meson-log.txt 2>/dev/null | head -1)
+          if [ -n "$log" ]; then
+            text=$( { grep -E 'FAILED|error|ERROR|undefined symbol' "$log" | head -30; tail -8 "$log"; } | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=build log::$text"
+          fi
+
+  load:
+    name: Load DLL on Windows ARM64
+    needs: icd
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nvk-windows-arm64
+          path: dist
+      - name: LoadLibrary and resolve the ICD entry point
+        shell: pwsh
+        run: |
+          Add-Type -Namespace W -Name K -MemberDefinition @'
+          [DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string path);
+          [DllImport("kernel32", CharSet=CharSet.Ansi)] public static extern System.IntPtr GetProcAddress(System.IntPtr module, string name);
+          '@
+          "Process architecture: $([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)"
+          $module = [W.K]::LoadLibraryW((Resolve-Path dist\libvulkan_nouveau.dll).Path)
+          if ($module -eq [IntPtr]::Zero) {
+            $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            Write-Host "::error::LoadLibrary failed with $code"; exit 1
+          }
+          if ([W.K]::GetProcAddress($module, 'vk_icdGetInstanceProcAddr') -eq [IntPtr]::Zero) {
+            Write-Host '::error::vk_icdGetInstanceProcAddr missing'; exit 1
+          }
