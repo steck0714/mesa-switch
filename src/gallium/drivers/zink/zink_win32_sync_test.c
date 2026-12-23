@@ -253,8 +253,8 @@ submission_batch(struct zink_context *ctx)
    batch->reordered_cmdbuf = (VkCommandBuffer)(uintptr_t)2;
    batch->unsynchronized_cmdbuf = (VkCommandBuffer)(uintptr_t)3;
    batch->has_work = batch->has_reordered_work = batch->has_unsync = true;
-   _mesa_set_init(&batch->dmabuf_exports, NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
-   cnd_init(&batch->usage.flush);
+   _mesa_hash_table_init(&batch->dmabuf_exports, NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
+   u_cnd_monotonic_init(&batch->usage.flush);
    util_queue_fence_init(&batch->flush_completed);
    ctx->bs = batch;
    return batch;
@@ -353,9 +353,9 @@ test_submission_bridge(struct zink_context *ctx, struct zink_screen *screen)
    CHECK(submissions == 5 && prepares == 5 && completions == 4);
    for (unsigned i = 0; i < ARRAY_SIZE(batches); ++i) {
       release_batch(screen, batches[i]);
-      cnd_destroy(&batches[i]->usage.flush);
+      u_cnd_monotonic_destroy(&batches[i]->usage.flush);
       util_queue_fence_destroy(&batches[i]->flush_completed);
-      _mesa_set_fini(&batches[i]->dmabuf_exports, NULL);
+      _mesa_hash_table_fini(&batches[i]->dmabuf_exports, NULL);
       free(batches[i]);
    }
    CHECK(destroys == before + 2);
