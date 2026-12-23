@@ -1,4 +1,4 @@
-name: Build Windows ARM64 NVK
+name: Build Windows drivers
 
 on:
   push:
@@ -31,37 +31,53 @@ jobs:
             Sort-Object { [version]$_.Name } | Select-Object -Last 1
           if (-not $sdk) { throw 'No Windows SDK with d3dkmthk.h' }
           $win = 'src/nouveau/vulkan/nvkmd/windows'
-          New-Item -ItemType Directory -Force out | Out-Null
-          $flags = @('--target=aarch64-pc-windows-msvc', '/c', '/std:c11', '/W4', '/WX',
-            '-Wno-nonportable-include-path', '/D_ARM64_', '/D_CRT_SECURE_NO_WARNINGS', "/imsvc$($sdk.FullName)\um",
-            "/imsvc$($sdk.FullName)\shared")
-          function Invoke-Cc([string]$name, [string[]]$extra, [string]$source) {
-            $log = & clang-cl @flags @extra "/Foout\$name" -- "$win/$source" 2>&1 | Out-String
-            Write-Host $log
-            if ($LASTEXITCODE) {
-              $text = ($log -split "`r?`n" | Select-String 'error' | Select-Object -First 20) -join '%0A'
-              Write-Host "::error title=clang-cl $source::$text"
-              exit 1
+          $targets = @{
+            arm64 = @('--target=aarch64-pc-windows-msvc', '/D_ARM64_')
+            x64 = @('--target=x86_64-pc-windows-msvc', '/D_AMD64_')
+            x86 = @('--target=i686-pc-windows-msvc', '/D_X86_')
+          }
+          foreach ($arch in $targets.Keys) {
+            New-Item -ItemType Directory -Force "out/$arch" | Out-Null
+            $flags = $targets[$arch] + @('/c', '/std:c11', '/W4', '/WX', '-Wno-nonportable-include-path',
+              '/D_CRT_SECURE_NO_WARNINGS', "/imsvc$($sdk.FullName)\um", "/imsvc$($sdk.FullName)\shared")
+            $units = @(
+              @('kmt-sdk', 'test-kmt-sdk.c', @()),
+              @('kmt-native', 'kmt_native.c', @('/O2', '/Gy', '/GS-', '/Zl')),
+              @('test-kmt-shared', 'test-kmt-shared.c', @('/O2', '/GS-', '/Zl')),
+              @('test-kmt-sync', 'test-kmt-sync.c', @('/O2', '/GS-', '/Zl')),
+              @('test-kmt-displayable', 'test-kmt-displayable.c', @('/O2', '/GS-', '/Zl')),
+              @('test-kmt-memory', 'test-kmt-memory.c', @('/O2', '/GS-', '/Zl')))
+            foreach ($unit in $units) {
+              $extra = $unit[2]
+              $log = & clang-cl @flags @extra "/Foout/$arch/$($unit[0]).obj" -- "$win/$($unit[1])" 2>&1 | Out-String
+              Write-Host $log
+              if ($LASTEXITCODE) {
+                $text = ($log -split "`r?`n" | Select-String 'error' | Select-Object -First 20) -join '%0A'
+                Write-Host "::error title=clang-cl $arch $($unit[1])::$text"
+                exit 1
+              }
             }
           }
-          Invoke-Cc 'kmt-sdk.obj' @() 'test-kmt-sdk.c'
-          Invoke-Cc 'kmt-native.obj' @('/O2', '/Gy', '/GS-', '/Zl') 'kmt_native.c'
       - uses: actions/upload-artifact@v4
         with:
-          name: kmt-native
-          path: out/kmt-native.obj
+          name: kmt-objects
+          path: out/
           if-no-files-found: error
 
   icd:
-    name: ICD DLL (cross build)
+    name: NVK ICD (${{ matrix.arch }})
     needs: kmt
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ arm64, x64, x86 ]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: kmt-native
+          name: kmt-objects
           path: ${{ runner.temp }}/kmt
       - name: Install host packages
         run: |
@@ -70,24 +86,21 @@ jobs:
             ninja-build pkg-config flex bison glslang-tools spirv-tools \
             llvm-18-dev libclang-18-dev libclang-cpp18-dev libclang-common-18-dev \
             libclc-18-dev llvm-spirv-18 libllvmspirvlib-18-dev \
-            libelf-dev libexpat1-dev libzstd-dev zlib1g-dev libdrm-dev
+            libelf-dev libexpat1-dev libzstd-dev zlib1g-dev libdrm-dev \
+            python3-mako python3-yaml python3-packaging
           pipx install --force meson
-          sudo apt-get install -y python3-mako python3-yaml python3-packaging
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
           echo 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/llvm22.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-22 libclang1-22 libclang-common-22-dev
       - name: Install Rust tools
         run: |
-          rustup toolchain install stable --profile minimal --target aarch64-pc-windows-gnullvm
+          rustup toolchain install stable --profile minimal \
+            --target aarch64-pc-windows-gnullvm,x86_64-pc-windows-gnullvm,i686-pc-windows-gnullvm
           rustup default stable
           cargo install --locked bindgen-cli cbindgen
       - name: Install LLVM-MinGW
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/llvm-mingw.tar.xz" \
-            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_TAG/$LLVM_MINGW.tar.xz"
-          tar xf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP"
-          echo "TC=$RUNNER_TEMP/$LLVM_MINGW" >> "$GITHUB_ENV"
+        run: bash .github/scripts/install-llvm-mingw.sh
       - name: Build host tools
         run: |
           meson setup build-native --buildtype=release \
@@ -98,130 +111,110 @@ jobs:
           ninja -C build-native src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2
           echo "$PWD/build-native/src/compiler/clc" >> "$GITHUB_PATH"
           echo "$PWD/build-native/src/compiler/spirv" >> "$GITHUB_PATH"
-      - name: Configure
-        env:
-          LIBCLANG_PATH: /usr/lib/llvm-22/lib
-          CLANG_PATH: /usr/lib/llvm-22/bin/clang
-        run: |
-          bin="$TC/bin"
-          builtin_headers=$(echo "$TC"/lib/clang/*/include)
-          cat > cross.ini <<INI
-          [binaries]
-          c = '$bin/aarch64-w64-mingw32-clang'
-          cpp = '$bin/aarch64-w64-mingw32-clang++'
-          ar = '$bin/llvm-ar'
-          strip = '$bin/llvm-strip'
-          windres = '$bin/aarch64-w64-mingw32-windres'
-          rust = ['rustc', '--target=aarch64-pc-windows-gnullvm', '-Clinker=$bin/aarch64-w64-mingw32-clang']
-          [properties]
-          needs_exe_wrapper = true
-          bindgen_clang_arguments = ['--target=aarch64-w64-windows-gnu', '--sysroot=$TC/aarch64-w64-mingw32', '-isystem', '$TC/generic-w64-mingw32/include', '-idirafter', '$builtin_headers']
-          [built-in options]
-          cpp_link_args = ['-static']
-          [host_machine]
-          system = 'windows'
-          cpu_family = 'aarch64'
-          cpu = 'armv8'
-          endian = 'little'
-          INI
-          meson setup build-arm64 --cross-file cross.ini --buildtype=release \
-            -Dplatforms=windows -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dtgd3d=disabled \
-            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled \
-            -Dopengl=false -Dllvm=disabled -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled \
-            -Dshader-cache=enabled -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled \
-            -Dbuild-tests=false -Dmesa-clc=system -Dprecomp-compiler=system \
-            -Dnvk-build-id="$GITHUB_SHA" \
-            -Dnvk-windows-kmt-object="$RUNNER_TEMP/kmt/kmt-native.obj"
       - name: Build
         env:
           LIBCLANG_PATH: /usr/lib/llvm-22/lib
           CLANG_PATH: /usr/lib/llvm-22/bin/clang
+          ARCH: ${{ matrix.arch }}
         run: |
           set -o pipefail
-          ninja -C build-arm64 src/nouveau/vulkan/libvulkan_nouveau.dll 2>&1 | tee build.log
-      - name: Package
-        run: |
-          mkdir -p dist
-          cp build-arm64/src/nouveau/vulkan/libvulkan_nouveau.dll dist/
-          printf '%s\n' '{"file_format_version": "1.0.0", "ICD": {"library_path": ".\\libvulkan_nouveau.dll", "api_version": "1.4.0"}}' > dist/nvk_windows_icd.json
-          "$TC/bin/llvm-readobj" --file-headers --coff-exports dist/libvulkan_nouveau.dll | tee exports.txt
-          grep -q IMAGE_FILE_MACHINE_ARM64 exports.txt
-          grep -q vk_icdGetInstanceProcAddr exports.txt
+          {
+            obj="$RUNNER_TEMP/kmt/$ARCH"
+            bash .github/scripts/cross-file.sh "$ARCH" > cross.ini
+            meson setup build-cross --cross-file cross.ini --buildtype=release \
+              -Dplatforms=windows -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dtgd3d=disabled \
+              -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled \
+              -Dopengl=false -Dllvm=disabled -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled \
+              -Dshader-cache=enabled -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled \
+              -Dbuild-tests=true -Dmesa-clc=system -Dprecomp-compiler=system \
+              -Dnvk-build-id="$GITHUB_SHA" -Dnvk-windows-kmt-object="$obj/kmt-native.obj"
+            controls="test-nvk-win32-sync test-nvk-win32-owner test-nvk-win32-written test-nvk-mem-registry test-nvk-win-memory-index test-nvk-native-payload"
+            targets=src/nouveau/vulkan/libvulkan_nouveau.dll
+            for t in $controls; do targets="$targets src/nouveau/vulkan/$t.exe"; done
+            ninja -C build-cross $targets
+
+            mkdir -p dist
+            cp build-cross/src/nouveau/vulkan/libvulkan_nouveau.dll dist/
+            for t in $controls; do cp "build-cross/src/nouveau/vulkan/$t.exe" dist/; done
+
+            case "$ARCH" in arm64) t=aarch64 ;; x64) t=x86_64 ;; x86) t=i686 ;; esac
+            cc="$TC/bin/$t-w64-mingw32-clang"
+            win=src/nouveau/vulkan/nvkmd/windows
+            flags="-std=c11 -O2 -Wall -Wextra -Werror"
+            $cc $flags -Iinclude -Isrc/vulkan/util $win/test-win32-image-flags.c -o dist/test-win32-image-flags.exe
+            $cc "$obj/test-kmt-shared.obj" "$obj/kmt-native.obj" -Wl,--gc-sections -lgdi32 -o dist/test-kmt-shared.exe
+            $cc "$obj/test-kmt-sync.obj" "$obj/kmt-native.obj" -Wl,--gc-sections -lgdi32 -ladvapi32 -o dist/test-kmt-sync.exe
+            $cc "$obj/test-kmt-displayable.obj" "$obj/kmt-native.obj" -Wl,--gc-sections -lgdi32 -o dist/test-kmt-displayable.exe
+            $cc "$obj/test-kmt-memory.obj" "$obj/kmt-native.obj" -Wl,--gc-sections -lgdi32 -o dist/test-kmt-memory.exe
+            $cc $flags $win/check-shared.c $win/kmt.c "$obj/kmt-native.obj" -lgdi32 -o dist/nvk-windows-shared-check.exe
+            $cc $flags $win/check-memory.c $win/kmt.c "$obj/kmt-native.obj" -lgdi32 -o dist/nvk-windows-memory-check.exe
+            $cc $flags -Iinclude $win/check-vulkan-shared.c $win/kmt.c -o dist/nvk-windows-vulkan-shared-check.exe
+            for pair in check:nvk-windows-check test-kmt:test-kmt nvdec_check:nvdec-resource-query; do
+              $cc $flags -Iinclude -I$win $win/${pair%:*}.c $win/kmt.c -o dist/${pair#*:}.exe
+            done
+            $cc $flags -static src/vulkan/wsi/tests/win32_pacing.c -o dist/test-win32-pacing.exe
+            $cc $flags -Isrc -Isrc/nouveau/headers -Isrc/nouveau/headers/nvidia/classes $win/test-exec-transport.c -o dist/test-exec-transport.exe
+
+            manifest=nvk_windows_icd.json
+            [ "$ARCH" = x86 ] && manifest=nvk_windows_icd.x86.json
+            printf '%s\n' '{"file_format_version": "1.0.0", "ICD": {"library_path": ".\\libvulkan_nouveau.dll", "api_version": "1.4.0"}}' > "dist/$manifest"
+            "$TC/bin/llvm-readobj" --coff-exports dist/libvulkan_nouveau.dll | grep -q vk_icdGetInstanceProcAddr
+          } 2>&1 | tee build.log
       - uses: actions/upload-artifact@v4
         with:
-          name: nvk-windows-arm64
+          name: nvk-windows-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
       - name: Report errors
         if: failure()
-        run: |
-          log=build.log
-          [ -s "$log" ] || log=$(ls -t build-arm64/meson-logs/meson-log.txt build-native/meson-logs/meson-log.txt 2>/dev/null | head -1)
-          if [ -n "$log" ]; then
-            text=$( { grep -E 'FAILED|error|ERROR|undefined symbol' "$log" | head -30; tail -8 "$log"; } | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=build log::$text"
-          fi
+        run: bash .github/scripts/report.sh "NVK ${{ matrix.arch }}" build.log
 
   tgd3d:
-    name: tgd3d UMD (cross build)
+    name: tgd3d and legacy9 clients (${{ matrix.arch }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ arm64, x64, x86 ]
     steps:
       - uses: actions/checkout@v4
       - name: Install host packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build pkg-config flex bison glslang-tools \
-            python3-mako python3-yaml python3-packaging
+            ninja-build pkg-config flex bison glslang-tools python3-mako python3-yaml python3-packaging
           pipx install --force meson
       - name: Install LLVM-MinGW
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/llvm-mingw.tar.xz" \
-            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_TAG/$LLVM_MINGW.tar.xz"
-          tar xf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP"
-          echo "TC=$RUNNER_TEMP/$LLVM_MINGW" >> "$GITHUB_ENV"
+        run: bash .github/scripts/install-llvm-mingw.sh
       - name: Fetch SDK and WDK headers from NuGet
         run: |
-          fetch() {
-            base="https://api.nuget.org/v3-flatcontainer/$1"
-            version=$(curl -fsSL "$base/index.json" | python3 -c 'import json,sys
-          v=[x for x in json.load(sys.stdin)["versions"] if x.startswith("10.0.26100.") and "-" not in x]
-          print(max(v,key=lambda x:[int(n) for n in x.split(".")]))')
-            echo "$1 $version"
-            curl -fsSL -o "$RUNNER_TEMP/$2.nupkg" "$base/$version/$1.$version.nupkg"
-            unzip -q -o "$RUNNER_TEMP/$2.nupkg" 'c/Include/*' -d "$RUNNER_TEMP/$2"
-            inc=$(ls -d "$RUNNER_TEMP/$2"/c/Include/*/ | head -1)
-            echo "$3=${inc%/}" >> "$GITHUB_ENV"
-          }
-          fetch microsoft.windows.sdk.cpp sdk SDK_INCLUDE
-          fetch microsoft.windows.wdk.x64 wdk WDK_INCLUDE
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.sdk.cpp sdk SDK_INCLUDE
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.wdk.x64 wdk WDK_INCLUDE
       - name: Build
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          bin="$TC/bin"
-          cat > "$RUNNER_TEMP/tgd3d.ini" <<INI
-          [binaries]
-          c = '$bin/aarch64-w64-mingw32-clang'
-          cpp = '$bin/aarch64-w64-mingw32-clang++'
-          ar = '$bin/llvm-ar'
-          strip = '$bin/llvm-strip'
-          windres = '$bin/aarch64-w64-mingw32-windres'
-          [properties]
-          needs_exe_wrapper = true
-          [host_machine]
-          system = 'windows'
-          cpu_family = 'aarch64'
-          cpu = 'armv8'
-          endian = 'little'
-          INI
           set -o pipefail
-          meson subprojects download dxbc-spirv
-          python3 tegra-x1-wddm/tools/build_tgd3d.py --out "$RUNNER_TEMP/tgd3d" \
-            --work-dir "$RUNNER_TEMP/tgd3d-work" --cross-file "$RUNNER_TEMP/tgd3d.ini" \
-            --sdk-include "$SDK_INCLUDE" --wdk-include "$WDK_INCLUDE" 2>&1 | tee build.log
+          {
+            bash .github/scripts/cross-file.sh "$ARCH" | grep -v -e '^rust' -e '^bindgen' -e '^cpp_link_args' -e '^\[built-in' > "$RUNNER_TEMP/tgd3d.ini"
+            meson subprojects download dxbc-spirv
+            python3 tegra-x1-wddm/tools/build_tgd3d.py --out "$RUNNER_TEMP/tgd3d" \
+              --work-dir "$RUNNER_TEMP/tgd3d-work" --cross-file "$RUNNER_TEMP/tgd3d.ini" \
+              --sdk-include "$SDK_INCLUDE" --wdk-include "$WDK_INCLUDE"
+            headers="$RUNNER_TEMP/tgd3d-work/out/headers"
+            [ -d "$headers" ] || headers=$(dirname "$(find "$RUNNER_TEMP/tgd3d-work" "$RUNNER_TEMP/tgd3d" -name d3dumddi.h | head -1)")
+            for runtime in "" --runtime; do
+              name=legacy9-pixels
+              [ -n "$runtime" ] && name=legacy9-runtime
+              python3 tegra-x1-wddm/tools/build_legacy9_pixels.py --out "$RUNNER_TEMP/$name" \
+                --work-dir "$RUNNER_TEMP/$name-work" --toolchain "$TC" --headers "$headers" --abi "$ARCH" $runtime
+              cp "$RUNNER_TEMP/$name/$name.exe" "$RUNNER_TEMP/tgd3d/"
+            done
+          } 2>&1 | tee build.log
       - uses: actions/upload-artifact@v4
         with:
-          name: tgd3d-windows-arm64
+          name: tgd3d-windows-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/tgd3d/*.dll
             ${{ runner.temp }}/tgd3d/*.exe
@@ -229,53 +222,202 @@ jobs:
           if-no-files-found: error
       - name: Report errors
         if: failure()
-        run: |
-          log=build.log
-          if [ -s "$log" ]; then
-            text=$( { grep -E 'FAILED|error|ERROR|undefined symbol|not found' "$log" | head -30; tail -8 "$log"; } | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=tgd3d build log::$text"
-          fi
+        run: bash .github/scripts/report.sh "tgd3d ${{ matrix.arch }}" build.log
 
-  load:
-    name: Load DLL on Windows ARM64
-    needs: [icd, tgd3d]
-    runs-on: windows-11-arm
-    timeout-minutes: 15
+  d3d10umd:
+    name: d3d10umd NVK and Zink (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ arm64, x64, x86 ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config flex bison glslang-tools python3-mako python3-yaml python3-packaging
+          pipx install --force meson
+      - name: Install LLVM-MinGW
+        run: bash .github/scripts/install-llvm-mingw.sh
+      - name: Fetch SDK and WDK headers from NuGet
+        run: |
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.sdk.cpp sdk SDK_INCLUDE
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.wdk.x64 wdk WDK_INCLUDE
+      - name: Build
+        run: |
+          set -o pipefail
+          bash .github/scripts/cross-file.sh "${{ matrix.arch }}" | grep -v -e '^rust' -e '^bindgen' > cross.ini
+          python3 tegra-x1-wddm/tools/build_umd.py --out "$RUNNER_TEMP/umd" --cross-file cross.ini \
+            --sdk-include "$SDK_INCLUDE" --wdk-include "$WDK_INCLUDE" 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: d3d10umd-windows-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/umd/*.dll
+            ${{ runner.temp }}/umd/*.exe
+            ${{ runner.temp }}/umd/manifest.json
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: bash .github/scripts/report.sh "d3d10umd ${{ matrix.arch }}" build.log
+
+  kmd:
+    name: Kernel drivers (ARM64, unsigned, no firmware)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Install host packages
+        run: |
+          brew install llvm lld glslang spirv-tools
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+      - name: Fetch SDK and WDK from NuGet
+        run: |
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.sdk.cpp sdk SDK_INCLUDE
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.wdk.arm64 wdk WDK_INCLUDE
+      - name: Build and run host tests
+        run: |
+          set -o pipefail
+          common="--wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE --without-firmware"
+          {
+            python3 tegra-x1-wddm/tools/build.py $common --display --probe --windows-tests \
+              --native-test-version 161 --out "$RUNNER_TEMP/display"
+            python3 tegra-x1-wddm/tools/build.py $common --render --out "$RUNNER_TEMP/render"
+          } 2>&1 | tee build.log
+      - name: Collect
+        run: |
+          mkdir -p dist/tests
+          cp -R "$RUNNER_TEMP/display/kit" dist/display-and-probe
+          cp -R "$RUNNER_TEMP/render/kit" dist/render-only
+          cp "$RUNNER_TEMP"/display/*.exe dist/tests/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmd-windows-arm64
+          path: dist/
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: bash .github/scripts/report.sh "KMD" build.log
+
+  tools:
+    name: vkcube and performance check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/Vulkan-Tools
+          ref: vulkan-sdk-1.4.309.0
+          path: external/Vulkan-Tools
+      - uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: vulkan-sdk-1.4.309.0
+          path: external/Vulkan-Headers
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+      - name: Install LLVM-MinGW
+        run: bash .github/scripts/install-llvm-mingw.sh
+      - name: Build
+        run: |
+          set -o pipefail
+          {
+            for pair in arm64:aarch64 x64:x86_64 x86:i686; do
+              python3 tegra-x1-wddm/tools/build_vkcube.py --source external/Vulkan-Tools \
+                --headers external/Vulkan-Headers/include \
+                --cc "$TC/bin/${pair#*:}-w64-mingw32-clang" --out "$PWD/dist/vkcube-${pair%:*}"
+            done
+            sysroot="$RUNNER_TEMP/sysroot"
+            mkdir -p "$sysroot"
+            ln -s "$TC/generic-w64-mingw32/include" "$sysroot/include"
+            tool=tegra-x1-wddm/integration/switch-lite/performance-check
+            (cd "$RUNNER_TEMP" && MINGW_SYSROOT="$sysroot" BUILD_TESTS=1 sh "$GITHUB_WORKSPACE/$tool/build.sh")
+            mkdir -p dist/performance-check
+            cp "$RUNNER_TEMP"/ui/*.exe dist/performance-check/
+            rm -f dist/performance-check/test-gpu-pass
+          } 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-tools
+          path: dist/
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: bash .github/scripts/report.sh "tools" build.log
+
+  test:
+    name: Run CPU tests (${{ matrix.arch }})
+    needs: [ icd, tgd3d, d3d10umd, kmd ]
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: windows-11-arm
+          - arch: x64
+            runner: windows-latest
+          - arch: x86
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: nvk-windows-arm64
-          path: dist
-      - name: LoadLibrary and resolve the ICD entry point
-        shell: pwsh
-        run: |
-          Add-Type -Namespace W -Name K -MemberDefinition @'
-          [DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string path);
-          [DllImport("kernel32", CharSet=CharSet.Ansi)] public static extern System.IntPtr GetProcAddress(System.IntPtr module, string name);
-          '@
-          "Process architecture: $([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)"
-          $module = [W.K]::LoadLibraryW((Resolve-Path dist\libvulkan_nouveau.dll).Path)
-          if ($module -eq [IntPtr]::Zero) {
-            $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-            Write-Host "::error::LoadLibrary failed with $code"; exit 1
-          }
-          if ([W.K]::GetProcAddress($module, 'vk_icdGetInstanceProcAddr') -eq [IntPtr]::Zero) {
-            Write-Host '::error::vk_icdGetInstanceProcAddr missing'; exit 1
-          }
+          name: nvk-windows-${{ matrix.arch }}
+          path: nvk
       - uses: actions/download-artifact@v4
         with:
-          name: tgd3d-windows-arm64
+          name: tgd3d-windows-${{ matrix.arch }}
           path: tgd3d
-      - name: Run tgd3d contract tests
+      - uses: actions/download-artifact@v4
+        if: matrix.arch == 'arm64'
+        with:
+          name: kmd-windows-arm64
+          path: kmd
+      - name: Load the ICD
         shell: pwsh
         run: |
-          $log = & .\tgd3d\tgd3d-contracts.exe 2>&1 | Out-String
-          $code = $LASTEXITCODE
-          Write-Host $log
-          if ($code) {
-            $text = ($log -split "`r?`n" | Select-Object -Last 20) -join '%0A'
-            Write-Host "::error title=tgd3d-contracts exit $code::$text"
+          $script = @'
+          Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string path); [DllImport("kernel32", CharSet=CharSet.Ansi)] public static extern System.IntPtr GetProcAddress(System.IntPtr module, string name);'
+          $module = [W.K]::LoadLibraryW((Resolve-Path nvk\libvulkan_nouveau.dll).Path)
+          if ($module -eq [IntPtr]::Zero) { Write-Host "::error::LoadLibrary failed $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"; exit 1 }
+          if ([W.K]::GetProcAddress($module, 'vk_icdGetInstanceProcAddr') -eq [IntPtr]::Zero) { Write-Host '::error::vk_icdGetInstanceProcAddr missing'; exit 1 }
+          Write-Host "ICD loaded in a $([IntPtr]::Size * 8)-bit process"
+          '@
+          Set-Content load.ps1 $script
+          $shell = if ('${{ matrix.arch }}' -eq 'x86') { "$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" } else { 'pwsh' }
+          & $shell -NoProfile -ExecutionPolicy Bypass -File load.ps1
+          exit $LASTEXITCODE
+      - name: Run tests
+        shell: pwsh
+        run: |
+          $tests = @(Get-ChildItem nvk\test-nvk-*.exe, nvk\test-kmt-shared.exe, nvk\test-kmt-sync.exe,
+            nvk\test-kmt-displayable.exe, nvk\test-kmt-memory.exe, nvk\test-win32-image-flags.exe,
+            nvk\test-win32-pacing.exe, nvk\test-exec-transport.exe, tgd3d\tgd3d-contracts.exe)
+          if (Test-Path kmd\tests) { $tests += Get-ChildItem kmd\tests\test-*.exe }
+          $failed = @()
+          foreach ($test in $tests) {
+            $out = "$($test.BaseName).log"
+            $p = Start-Process $test.FullName -WorkingDirectory $test.DirectoryName -RedirectStandardOutput $out -RedirectStandardError "$out.err" -PassThru -NoNewWindow
+            $handle = $p.Handle
+            if (-not $p.WaitForExit(120000)) { $p.Kill(); $failed += "$($test.Name): timeout"; continue }
+            $text = (Get-Content $out, "$out.err" -ErrorAction SilentlyContinue | Select-Object -Last 4) -join ' | '
+            Write-Host "$($test.Name) exit $($p.ExitCode) $text"
+            if ($p.ExitCode) { $failed += "$($test.Name) exit $($p.ExitCode): $text" }
+          }
+          Write-Host "::notice title=CPU tests ${{ matrix.arch }}::$($tests.Count - $failed.Count) of $($tests.Count) passed"
+          if ($failed) {
+            Write-Host "::error title=CPU tests ${{ matrix.arch }}::$($failed -join '%0A')"
             exit 1
           }
-          $tail = ($log -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 5) -join '%0A'
-          Write-Host "::notice title=tgd3d-contracts passed::$tail"

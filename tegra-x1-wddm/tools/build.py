@@ -44,6 +44,8 @@ parser.add_argument("--nvdec-firmware", type=Path,
                     help="external nvidia/tegra210/nvdec.bin for NVDEC host tests")
 parser.add_argument("--nvdec-sample", type=Path,
                     help="720p H.264 Annex B sample for NVDEC parser/command tests")
+parser.add_argument("--without-firmware", action="store_true",
+                    help="build --probe, --render or --display packages without the external NVIDIA firmware")
 args = parser.parse_args()
 if args.native_test_version is not None and (not (args.display or args.render) or not 1 <= args.native_test_version <= 65535):
     parser.error("--native-test-version requires --display or --render and a version from 1 to 65535")
@@ -55,12 +57,13 @@ if args.render_gpu_khz != 729600 and not (args.display or args.render):
     parser.error("the low-power render clock requires --display or --render")
 build_miniport = args.render or args.display
 gr_names=("NETB_img.bin", "fecs.bin", "gpccs.bin")
-if (args.probe or build_miniport) and (not args.gr_firmware or
+need_firmware = (args.probe or build_miniport) and not args.without_firmware
+if need_firmware and (not args.gr_firmware or
     any(not (args.gr_firmware / n).is_file() for n in gr_names)):
     parser.error("--probe, --render and --display require --gr-firmware with the three external NVIDIA GR files")
 acr_names=("nv_acr_ucode_prod.bin", "pmu_bl.bin", "gpmu_ucode_image.bin",
            "gpmu_ucode_desc.bin", "pmu_sig.bin", "fecs_sig.bin")
-if (args.probe or build_miniport) and (not args.acr_firmware or
+if need_firmware and (not args.acr_firmware or
     any(not (args.acr_firmware / n).is_file() for n in acr_names)):
     parser.error("--probe, --render and --display require --acr-firmware with all six external NVIDIA ACR files")
 mesa_base = subprocess.run(
@@ -565,6 +568,8 @@ if args.windows_tests:
                     str(args.out / "dock_modes.obj"),str(sdk_lib)],check=True)
 
 def copy_firmware(dest):
+    if args.without_firmware:
+        return
     for filename in gr_names:
         shutil.copyfile(args.gr_firmware / filename, dest / filename)
     for filename in acr_names:
@@ -644,7 +649,7 @@ if build_miniport:
         # Keep the driver version and device identity for a firmware-only trial.
         # Windows deduplicates the old package if its INF is byte-identical.
         hs_acr = args.acr_firmware / "nv_acr_ucode_prod.bin"
-        if hashlib.sha256(hs_acr.read_bytes()).hexdigest() == "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841":
+        if not args.without_firmware and hashlib.sha256(hs_acr.read_bytes()).hexdigest() == "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841":
             display_inf = display_inf.replace('Disk="T214 render driver"',
                                               'Disk="T214 render driver - ACR f948c259ca1c"')
         (dest / inf.name).write_text(display_inf)
