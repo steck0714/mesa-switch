@@ -70,7 +70,7 @@ test_queue_finish(void)
    for (unsigned cycle = 0; cycle < 16; ++cycle) {
       struct util_queue queue;
       CHECK(util_queue_init(&queue, "barrier", 16, WORKERS, 0, NULL));
-      util_queue_adjust_num_threads(&queue, WORKERS, false);
+      util_queue_adjust_num_threads(&queue, WORKERS);
       CHECK(queue.num_threads == WORKERS);
       for (unsigned round = 0; round < 32; ++round) {
          for (unsigned i = 0; i < WORKERS; ++i)
