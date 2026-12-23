@@ -293,7 +293,7 @@ jobs:
           set -o pipefail
           common="--wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE --without-firmware"
           {
-            python3 tegra-x1-wddm/tools/build.py $common --display --probe --windows-tests \
+            python3 tegra-x1-wddm/tools/build.py $common --display --probe --keep-fan --windows-tests \
               --native-test-version 161 --out "$RUNNER_TEMP/display"
             python3 tegra-x1-wddm/tools/build.py $common --render --out "$RUNNER_TEMP/render"
           } 2>&1 | tee build.log
