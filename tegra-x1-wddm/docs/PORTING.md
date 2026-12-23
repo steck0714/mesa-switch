@@ -70,8 +70,7 @@ python3 src/nouveau/vulkan/nvkmd/windows/build_icd.py \
 The script builds the checked-out Mesa source and produces a matched
 `libvulkan_nouveau.dll` and `nvk_windows_icd.json`. The ICD requires the
 matching live adapter LUID and the KMD's `NATIVE_SUBMIT` capability.
-Set `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1` to enable enumeration of the
-experimental GM20B device.
+NVK enumerates a native-ready GM20B by default.
 Use `test-kmt.exe` for the controlled KMT cases and `nvk-windows-check.exe`
 for live ICD enumeration.
 `test-kmt-shared.exe` exercises the SDK-backed shared-resource lifecycle
@@ -114,7 +113,6 @@ the ICD; the trial needed a temporary per-adapter `VulkanDriverName`
 registration, saved and removed by its rollback script:
 
 ```bat
-set NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1
 set VK_DRIVER_FILES=%CD%\nvk_windows_icd.json
 vkcube.exe --suppress_popups --gpu_number 0 --present_mode 2 --width 256 --height 256 --c 120
 ```
@@ -219,10 +217,13 @@ For a rotation trial, `rotation-test <degrees>` validates the requested mode
 without applying it. `rotation <degrees>` applies it temporarily; only
 `rotation-save <degrees>` persists it. Accepted angles are 0/90/180/270 in
 the [CCD clockwise convention](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ne-wingdi-displayconfig_rotation).
-The helper keeps the current target timing/identity, derives source dimensions
-from the native signal, validates the complete configuration, then checks the
-returned source size, target size and rotation. It does not allow Windows to
-silently choose another mode. These commands require an active input desktop.
+For this fixed-panel KMD, the helper keeps the native CCD source extent and
+checks the separately oriented DEVMODE desktop extent. It first validates
+strictly; error 1610 permits a second validation with `SDC_ALLOW_CHANGES`.
+The same flags are used for apply, followed by checks of source size, position,
+format, desktop size, rotation and the complete target timing. JSON records
+both the strict result and the adjustment flags. These commands require an
+active input desktop. API acceptance does not verify the physical scanout.
 [Validation, temporary apply and persistence flags](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setdisplayconfig)
 
 The added rotation commands compile for Windows ARM64 with warnings treated as
@@ -234,6 +235,20 @@ the native driver accepts that configuration; physical application remains
 pending. The `.148` portrait trial used the previous, hash-verified helper.
 Keep the saved baseline snapshot for recovery and persist the final landscape
 mode only after the requested physical orientation is verified.
+
+`tools/rotation_pattern.cpp` draws four distinct corner colors, numbered
+direction labels, an arrow and a one-pixel border through GDI/DWM. It does not
+change display settings or rotate a bitmap. Run `rotation-pattern.exe 60
+ready.json` in the interactive session; the window closes after 60 seconds,
+or with Escape. Its ready/output records describe a logical desktop window,
+not physical acceptance. Capture comparison and physical orientation/cursor
+checks must be recorded separately.
+
+```sh
+"$ARM64_MINGW_CXX" -std=c++17 -O2 -static -municode \
+  -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+  tegra-x1-wddm/tools/rotation_pattern.cpp -luser32 -lgdi32 -o rotation-pattern.exe
+```
 
 Before a native trial, save `display-state.exe save user-display.bin` from
 the user's preferred baseline. Check `display-state.exe visible` before
@@ -275,7 +290,15 @@ All 58 downloaded records (506,317 bytes) match device-side lengths and
 SHA-256 values. The 1,192-byte user snapshot has SHA-256
 `af56a3943261198dac51fe1631d33c7481b641171f9ed14fd79298dd39e93d48`.
 
-The final orientation requirement is **hardware rotation and a 1280x720
+**2026-11-14 supersedes the DC-rotation experiment below:** the user selected
+tgd3d GPU prerotation into an ordinary 720x1280 portrait primary. DC column
+scan and decrement transforms have been removed. The logical desktop target
+remains 1280x720. CPU controls and ARM64 builds pass; physical output has not
+been tested. See `TGD3D_COLD_BOOT_HANDOFF_20261113.md` for the current path,
+frozen build provenance and Noble comparison. The following paragraphs
+describe the earlier hardware-rotation experiment, not the active plan.
+
+The final orientation requirement was **hardware rotation and a 1280x720
 landscape desktop**, with the controls in the normal left/right handheld
 position. Leave Windows in that landscape mode after validation. Until the
 hardware path passes, the saved portrait snapshot remains the experiment's
@@ -904,6 +927,19 @@ The audit found no byte/page-unit or 32-bit overflow error here. It does
 not establish complete cross-process `VK_EXT_memory_budget` accounting or
 mean that all driver/OS housekeeping memory is part of this reported heap.
 
+Since `59cda041` (2026-11-30), the KMD first reserves a 200 MiB
+DirectFlip-capable scanout segment and falls back to 16 MiB only on OOM.
+Counted allocations then have 312 MiB or 496 MiB, shared by every process,
+while NVK still reports a 512 MiB heap. Which size a given boot obtained has
+not been read back. `tools/check_memory_ceiling.py` checks these source
+rules and interprets live memory-probe output.
+[Review and limits](MEMORY_CEILING_REVIEW_20261220.md)
+A later branch candidate replaces the fixed rule with a RAM-derived working set,
+a low-memory floor and a memory trailer that NVK applies to its heap, device
+counter and heapBudget. `tests/test_memory_admission.py` runs the production
+admission, start and query code on the host against the old revision.
+[Memory admission](MEMORY_ADMISSION_20261221.md)
+
 One concrete error-translation defect was found: failed shared
 `CreateFileMappingW` calls mapped every error except invalid parameters to
 `STATUS_NO_MEMORY`. The bridge now preserves the SDK's
@@ -1246,11 +1282,29 @@ while keeping GM20B resource metadata and submission on the Tegra ABI.
   to its kernel driver.
   [NT resource sizing](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_queryresourceinfofromnthandle)
   [Allocations and imports](https://gitlab.freedesktop.org/lfrb/mesa/-/blob/801c9763c6043f0de8408e905a5324eea06d81d7/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.c) · [Queue submission](https://gitlab.freedesktop.org/lfrb/mesa/-/blob/801c9763c6043f0de8408e905a5324eea06d81d7/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c)
-- **`VK_EXT_memory_budget`.** NVK already exposes this extension. Use
-  RADV's `QueryVideoMemoryInfo` integration as a reference for live VidMm
-  data. Map `Budget` and `CurrentUsage` to the GM20B heaps within the 512 MiB
-  ceiling. `CurrentReservation` is a distinct WDDM value.
-  [RADV query](https://gitlab.freedesktop.org/lfrb/mesa/-/blob/801c9763c6043f0de8408e905a5324eea06d81d7/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c#L436) · [Windows budget fields](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info)
+- **`VK_EXT_memory_budget`.** NVK already exposes this extension. Its
+  Windows values are estimates by default: free system RAM scaled into the
+  512 MiB heap, and this process's `vkAllocateMemory` total. The KMT bridge
+  can query `D3DKMTQueryVideoMemoryInfo` for the calling process and keeps
+  the local and non-local segment groups separate. Which group VidMm charges
+  for the heap is not decided by source: the KMD's page-table and scanout
+  segments declare `LocalBudgetGroup`, but the paging-aperture segment that
+  holds every ordinary allocation declares neither budget-group flag, and
+  the WDK does not document a default. `nvk-windows-memory-check.exe <LUID>`
+  measures it on the device by sampling both groups around one resident
+  allocation; it also prints `Budget`, `CurrentUsage`, `CurrentReservation`
+  and `AvailableForReservation` per group and the raw segment statistics.
+  After a measured result, `NVK_WINDOWS_BUDGET_GROUP=local` or `non-local`
+  makes the heap report that group's `Budget` (bounded by the 512 MiB
+  ceiling) and `CurrentUsage`. A zero `Budget` or a failed query keeps the
+  estimate; `CurrentReservation` is never counted as usage. Without the
+  variable nothing changes. `test-kmt-memory.exe` covers the query ABI,
+  failure statuses, adapter-handle ownership and these rules with controlled
+  substitutes. The physical measurement is pending. Neither budget reflects
+  the KMD's lower ordinary-allocation ceiling or the adapter-wide charge
+  that other processes hold against it; see the
+  [ordinary-allocation ceiling](MEMORY_CEILING_REVIEW_20261220.md).
+  [Budget rules](../../src/nouveau/vulkan/nvkmd/windows/memory_budget.h) · [Segment flags](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_segmentflags) · [RADV query](https://gitlab.freedesktop.org/lfrb/mesa/-/blob/801c9763c6043f0de8408e905a5324eea06d81d7/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c#L436) · [Windows budget fields](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info)
 - **`VK_EXT_pageable_device_local_memory`.** The RADV branch provides
   examples of `MakeResident`, paging-fence waits and `Evict`. Implement and
   verify the extension on GM20B with `VK_EXT_memory_priority`, live allocation
@@ -1272,15 +1326,26 @@ while keeping GM20B resource metadata and submission on the Tegra ABI.
   DXGI present. GM20B needs hardware allocation, submission and present
   behind those entry points.
   [Mesa DDI example](../../src/gallium/targets/d3d10umd/README.md)
-- **Direct3D 9, 10 and 11.** Check the chosen DXVK version against the
-  live ICD. Its current requirements include `VK_EXT_depth_clip_enable`,
-  `VK_KHR_maintenance5`, `VK_KHR_maintenance6`, `VK_KHR_load_store_op_none`,
-  `VK_EXT_robustness2` and `VK_EXT_transform_feedback`. The common NVK
-  source already advertises these names. Verify the features and Win32
+- **Direct3D 9, 10 and 11.** DXVK is pinned to `v3.1.1`
+  (`b1a1c99ab52b687cf950d62c88bc2fa316b41663`). At that commit it requires
+  Vulkan 1.3, `VK_EXT_depth_clip_enable`, `VK_KHR_maintenance5`,
+  `VK_KHR_maintenance6`, `VK_KHR_load_store_op_none`, `VK_EXT_robustness2`
+  and `VK_KHR_swapchain`; `VK_EXT_transform_feedback` and
+  `VK_EXT_descriptor_buffer` are optional and enabled on NVK. Pre-Turing
+  indirect draws, `DrawAuto`, transform-feedback counter loads, and
+  `DispatchIndirect` use the validated `TG_GPU_SUBMIT_ABI_INDIRECT` (v2)
+  GPFIFO submission path across NVK, KMT, and the GM20B KMD. Native ARM64
+  DXVK and the ARM64 NVK ICD build with LLVM-MinGW; `x64`, `x86` (WOW64), and
+  `ARM64EC` KMT and ICD export ABIs are implemented, while full `x64`/`x86`
+  ICD DLL linking additionally requires the corresponding Rust `rust-std`
+  targets for NAK (`arm64ec` also requires an ARM64EC CRT/import sysroot).
+  Verify the features, indirect stages, VidMm budget group, and Win32
   swapchain on GM20B for each tested process architecture.
-  `VK_KHR_present_wait`, `VK_KHR_swapchain_maintenance1`
-  and `VK_EXT_attachment_feedback_loop_layout` are separate compatibility
-  checks. Compare the RADV WSI and synchronization paths for this work.
+  [Requirements, indirect submission, multi-arch status, build and smoke test](DXVK_GAMES.md)
+  `VK_KHR_swapchain_maintenance1` and
+  `VK_EXT_attachment_feedback_loop_layout` are separate compatibility
+  checks (`VK_KHR_present_wait` is disabled on Win32 GDI WSI). Compare the
+  RADV WSI and synchronization paths for this work.
   [DXVK driver support](https://github.com/doitsujin/dxvk/wiki/Driver-support) · [NVK platform gate](../../src/nouveau/vulkan/nvk_physical_device.h)
 - **Zink.** Run Mesa's `zink_check_requirements` against the live Windows
   NVK driver to identify the OpenGL levels it can support. Check window

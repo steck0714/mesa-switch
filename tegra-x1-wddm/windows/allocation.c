@@ -3,10 +3,42 @@
  * at de4a2161 and the documented Dxgkrnl contracts. See README for references.
  */
 #include "allocation.h"
+#include "shared_resource_abi.h"
 #include "adapter.h"
 #include "adapter_abi.h"
+#include "memory_policy.h"
 #include "../platform/t214_dc.h"
 #include "../platform/t214_resources.h"
+
+C_ASSERT(TG_GPU_DIRECT_FLIP_SEGMENT_BYTES <= TG_GPU_MEMORY_BUDGET_BYTES);
+
+/* Growth beyond the legacy floor needs the OS low-memory signal. Without
+ * the referenced event, or while it is signaled, only the floor is admitted. */
+static UINT64 ordinary_working_set(const TG_GPU_CONTEXT_ENGINE *e)
+{
+    return e->LowMemory ? e->WorkingSetBytes : TG_GPU_MEMORY_BUDGET_BYTES;
+}
+static BOOLEAN low_memory(const TG_GPU_CONTEXT_ENGINE *e)
+{
+    const PKEVENT event=e->LowMemory;
+    return event && KeReadStateEvent(event)!=0;
+}
+VOID TgGpuDescribeOrdinaryMemory(const TG_GPU_CONTEXT_ENGINE *e,struct tg_gpu_memory_info *m)
+{
+    const UINT64 scanout=e->Tables?e->Tables->Scanout.Bytes:0;
+    const UINT64 working_set=ordinary_working_set(e);
+    const BOOLEAN low=low_memory(e);
+    *m=(struct tg_gpu_memory_info){
+        .version=TG_MEMORY_QUERY_ABI,.size=sizeof(*m),
+        .flags=low?TG_MEMORY_QUERY_LOW_MEMORY:0u,
+        .limit_bytes=tg_gpu_ordinary_limit(working_set,scanout,low),
+        .ceiling_bytes=tg_gpu_ordinary_ceiling(working_set,scanout),
+        .floor_bytes=tg_gpu_ordinary_floor(scanout),
+        .charged_bytes=e->AllocationBytes,.scanout_bytes=scanout,
+        .table_bytes=e->Tables?e->Tables->Memory.Bytes:0,
+        .physical_bytes=e->PhysicalMemoryBytes,
+    };
+}
 
 #define TAG 0x41674754u
 typedef struct _TG_GPU_RESOURCE {
@@ -59,7 +91,9 @@ static NTSTATUS linear_layout(UINT width,UINT height,D3DDDIFORMAT format,UINT *p
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS request(const DXGK_ALLOCATIONINFO *info,TG_GPU_ALLOCATION_DESC *desc)
+static BOOLEAN dock_extent(UINT width,UINT height)
+{return (width==1280&&height==720)||(width==1920&&height==1080);}
+static NTSTATUS request(const DXGK_ALLOCATIONINFO *info,TG_GPU_ALLOCATION_DESC *desc,BOOLEAN dock)
 {
     const UINT size=info->PrivateDriverDataSize;
     const struct tg_gpu_allocation_request *r=&desc->Buffer;
@@ -93,13 +127,20 @@ static NTSTATUS request(const DXGK_ALLOCATIONINFO *info,TG_GPU_ALLOCATION_DESC *
         primary->Height=T214_DC_PANEL_HEIGHT;
         primary->Pitch=T214_DC_PANEL_PITCH;
     }
-    const BOOLEAN quarter=primary->Rotation==D3DDDI_ROTATION_90 ||
-        primary->Rotation==D3DDDI_ROTATION_270;
-    if(!(r->flags&TG_GPU_ALLOCATION_CPU_VISIBLE) || r->bytes!=T214_GPU_POST_FB_SIZE ||
-        primary->Reserved || primary->Rotation<D3DDDI_ROTATION_IDENTITY ||
-        primary->Rotation>D3DDDI_ROTATION_270 ||
-        primary->Width!=(quarter?T214_DC_PANEL_HEIGHT:T214_DC_PANEL_WIDTH) ||
-        primary->Height!=(quarter?T214_DC_PANEL_WIDTH:T214_DC_PANEL_HEIGHT) ||
+    const BOOLEAN display=(r->flags&TG_GPU_ALLOCATION_DISPLAY_PRIMARY)!=0;
+    const BOOLEAN quarter=primary->Rotation==D3DDDI_ROTATION_90 || primary->Rotation==D3DDDI_ROTATION_270;
+    const BOOLEAN portrait=primary->Width==T214_DC_PANEL_WIDTH && primary->Height==T214_DC_PANEL_HEIGHT;
+    const BOOLEAN landscape=primary->Width==T214_DC_PANEL_HEIGHT && primary->Height==T214_DC_PANEL_WIDTH;
+    const BOOLEAN internal=display ? (quarter ? landscape : portrait) : (portrait || landscape);
+    const BOOLEAN external=dock && dock_extent(primary->Width,primary->Height) &&
+        primary->Rotation==D3DDDI_ROTATION_IDENTITY && primary->ModeRotation<=D3DDDI_ROTATION_IDENTITY;
+    if(!(r->flags&TG_GPU_ALLOCATION_CPU_VISIBLE) ||
+        r->bytes!=(UINT64)primary->Width*primary->Height*4 ||
+        primary->ModeRotation>D3DDDI_ROTATION_270 ||
+        (primary->ModeRotation && !(r->flags&TG_GPU_ALLOCATION_DISPLAY_PRIMARY)) ||
+        primary->Rotation<D3DDDI_ROTATION_IDENTITY || primary->Rotation>D3DDDI_ROTATION_270 ||
+        (!display && primary->Rotation!=D3DDDI_ROTATION_IDENTITY) ||
+        !(internal || external) ||
         primary->Pitch!=primary->Width*4 ||
         (primary->Format!=D3DDDIFMT_X8R8G8B8 && primary->Format!=D3DDDIFMT_A8R8G8B8))
         return STATUS_INVALID_PARAMETER;
@@ -144,9 +185,11 @@ NTSTATUS APIENTRY TgGpuDdiCreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATI
         if(resource_desc.allocation_count!=a->NumAllocations)
             return STATUS_INVALID_PARAMETER;
     }
-    limit=TG_GPU_MEMORY_BUDGET_BYTES-e->Tables->Scanout.Bytes;
+    /* The batch must fit this start's ceiling; the charge below applies the
+     * current limit, which low memory holds at the legacy floor. */
+    limit=tg_gpu_ordinary_ceiling(ordinary_working_set(e),e->Tables->Scanout.Bytes);
     for(i=0;i<a->NumAllocations;++i) {
-        status=request(&a->pAllocationInfo[i],&desc);
+        status=request(&a->pAllocationInfo[i],&desc,e->DockScanout);
         if(!NT_SUCCESS(status)) return status;
         const UINT64 size=allocation_size(desc.Buffer.bytes);
         if(a->PrivateDriverDataSize) {
@@ -157,7 +200,9 @@ NTSTATUS APIENTRY TgGpuDdiCreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATI
         if(desc.Buffer.flags&TG_GPU_ALLOCATION_DISPLAY_PRIMARY) {
             /* VidMm manages residency within the already charged segment. */
             if(!e->Tables->Scanout.Handle || !(desc.Buffer.flags&TG_GPU_ALLOCATION_CPU_VISIBLE) ||
-                desc.Buffer.bytes!=T214_GPU_POST_FB_SIZE) return STATUS_INVALID_PARAMETER;
+                desc.Buffer.bytes>e->Tables->Scanout.Bytes ||
+                (a->pAllocationInfo[i].PrivateDriverDataSize==sizeof(desc.Buffer)&&
+                 desc.Buffer.bytes!=T214_GPU_POST_FB_SIZE)) return STATUS_INVALID_PARAMETER;
             continue;
         }
         if(size>limit-bytes) return STATUS_GRAPHICS_NO_VIDEO_MEMORY;
@@ -174,7 +219,10 @@ NTSTATUS APIENTRY TgGpuDdiCreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATI
     }
     /* Charge the batch before releasing the lock so concurrent devices
      * compete for the same UMA ceiling, including in-flight creates. */
-    if(e->AllocationBytes>limit || bytes>limit-e->AllocationBytes) {
+    limit=tg_gpu_ordinary_limit(ordinary_working_set(e),e->Tables->Scanout.Bytes,low_memory(e));
+    /* On a low-memory transition the current charge can exceed the floor.
+     * A primary uses the reserved scanout segment and adds no ordinary bytes. */
+    if(bytes && !tg_gpu_ordinary_fits(e->AllocationBytes,bytes,limit)) {
         KeReleaseSpinLock(&e->Lock,irql);return STATUS_GRAPHICS_NO_VIDEO_MEMORY;
     }
     e->AllocationBytes+=bytes;
@@ -188,7 +236,7 @@ NTSTATUS APIENTRY TgGpuDdiCreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATI
         r->Metadata=resource_desc;new_resource=TRUE;
     }
     for(i=0;i<a->NumAllocations;++i) {
-        status=request(&a->pAllocationInfo[i],&desc);
+        status=request(&a->pAllocationInfo[i],&desc,e->DockScanout);
         if(!NT_SUCCESS(status))goto fail;
         allocation=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*allocation),TAG);
         if(!allocation) { status=STATUS_NO_MEMORY;goto fail; }
@@ -254,18 +302,30 @@ static NTSTATUS APIENTRY describe_allocation(HANDLE adapter,DXGKARG_DESCRIBEALLO
     if(buffer && ((desc->Buffer.flags&TG_GPU_ALLOCATION_DISPLAY_PRIMARY) ||
         args->Flags.CheckDisplayMode || desc->Buffer.bytes>UINT32_MAX))
         return STATUS_NOT_SUPPORTED;
-    /* Report the allocation's own layout, not the panel's latest mode: old
-     * and new primaries can coexist during a mode change. */
+    UINT width=buffer?(UINT)desc->Buffer.bytes:linear?allocation->Desc.Linear.Width:desc->Width;
+    UINT height=buffer?1:linear?allocation->Desc.Linear.Height:desc->Height;
+    /* A display-mode query describes the mode, not the application's rotated
+     * storage extent. Dxgkrnl compares width/height BEFORE mode rotation; its
+     * cached mode stays panel-oriented while DXGI exposes rotated dimensions.
+     * Undo only the storage quarter-turn here. NONPREROTATED storage already
+     * has identity orientation. Ordinary allocation queries, pitch, backing
+     * and the DC's real scan direction remain unchanged. */
+    if(args->Flags.CheckDisplayMode && !linear && !buffer &&
+       (desc->Buffer.flags&TG_GPU_ALLOCATION_DISPLAY_PRIMARY) &&
+       (desc->Rotation==D3DDDI_ROTATION_90 || desc->Rotation==D3DDDI_ROTATION_270)) {
+        const UINT swap=width;width=height;height=swap;
+    }
     *args=(DXGKARG_DESCRIBEALLOCATION){
         .hAllocation=args->hAllocation,
-        .Width=buffer?(UINT)desc->Buffer.bytes:linear?allocation->Desc.Linear.Width:desc->Width,
-        .Height=buffer?1:linear?allocation->Desc.Linear.Height:desc->Height,
+        .Width=width,
+        .Height=height,
         .Format=(D3DDDIFORMAT)desc->Format,
         .MultisampleMethod={.NumSamples=1},
         .RefreshRate=(linear||buffer)?(D3DDDI_RATIONAL){0}:
             (D3DDDI_RATIONAL){desc->RefreshRate.Numerator,desc->RefreshRate.Denominator},
         .Flags=args->Flags,
-        .Rotation=(linear||buffer)?D3DDDI_ROTATION_IDENTITY:(D3DDDI_ROTATION)desc->Rotation,
+        .Rotation=(linear||buffer)?D3DDDI_ROTATION_IDENTITY:
+            (D3DDDI_ROTATION)(desc->ModeRotation?desc->ModeRotation:desc->Rotation),
     };
     return STATUS_SUCCESS;
 }
@@ -402,16 +462,23 @@ NTSTATUS APIENTRY TgGpuDdiCloseAllocation(HANDLE device,const DXGKARG_CLOSEALLOC
     KeAcquireSpinLock(&e->Lock,&irql);--d->OpenAllocations;--e->Creating;KeReleaseSpinLock(&e->Lock,irql);
     return STATUS_SUCCESS;
 }
+static NTSTATUS validate_open_access(TG_GPU_DEVICE *device, const TG_GPU_OPEN_ALLOCATION *open, BOOLEAN write)
+{
+    if (open->Device != device || !open->Allocation || open->Allocation->Engine != device->Engine)
+        return STATUS_INVALID_PARAMETER;
+    if (write && open->ReadOnly)
+        return STATUS_ACCESS_DENIED;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS TgGpuValidateOpenAllocationRange(TG_GPU_DEVICE *d,HANDLE handle,
                                          UINT64 offset,UINT64 bytes,BOOLEAN write)
 {
     TG_GPU_OPEN_ALLOCATION *open=handle;NTSTATUS status=STATUS_SUCCESS;KIRQL irql;
     if(!d || !open || !bytes) return STATUS_INVALID_PARAMETER;
     KeAcquireSpinLock(&d->Engine->Lock,&irql);
-    if(open->Device!=d || !open->Allocation || open->Allocation->Engine!=d->Engine)
-        status=STATUS_INVALID_PARAMETER;
-    else if(write && open->ReadOnly) status=STATUS_ACCESS_DENIED;
-    else if(offset>open->Allocation->Bytes || bytes>open->Allocation->Bytes-offset)
+    status=validate_open_access(d,open,write);
+    if(NT_SUCCESS(status) && (offset>open->Allocation->Bytes || bytes>open->Allocation->Bytes-offset))
         status=STATUS_INVALID_BUFFER_SIZE;
     KeReleaseSpinLock(&d->Engine->Lock,irql);return status;
 }
@@ -423,18 +490,58 @@ void TgGpuRegisterAllocationDdis(DRIVER_INITIALIZATION_DATA *d)
     d->DxgkDdiOpenAllocation=TgGpuDdiOpenAllocation;
     d->DxgkDdiCloseAllocation=TgGpuDdiCloseAllocation;
 }
-NTSTATUS TgGpuGetPresentSurface(TG_GPU_DEVICE *d,HANDLE handle,BOOLEAN write,
-    TG_GPU_PRIMARY_ALLOCATION_REQUEST *desc)
+/* A copy may use a window-sized linear RGB allocation. Direct scanout has
+ * its own stricter format, orientation and extent validation below. */
+static NTSTATUS copy_surface_layout(const TG_GPU_ALLOCATION *allocation,
+                                    TG_GPU_PRIMARY_ALLOCATION_REQUEST *desc, BOOLEAN rgba_source)
 {
-    NTSTATUS status=TgGpuValidateOpenAllocationRange(d,handle,0,T214_GPU_POST_FB_SIZE,write);
-    if(!NT_SUCCESS(status) || !desc)return NT_SUCCESS(status)?STATUS_INVALID_PARAMETER:status;
-    const TG_GPU_OPEN_ALLOCATION *open=handle;
-    *desc=open->Allocation->Desc.Primary;
-    if((desc->Buffer.flags&TG_GPU_ALLOCATION_LINEAR_SURFACE) ||
-       desc->Buffer.bytes!=T214_GPU_POST_FB_SIZE ||
-       (desc->Format!=D3DDDIFMT_X8R8G8B8 && desc->Format!=D3DDDIFMT_A8R8G8B8))
+    const TG_GPU_ALLOCATION_DESC *layout = &allocation->Desc;
+    if (layout->Buffer.flags & TG_GPU_ALLOCATION_LINEAR_SURFACE) {
+        const TG_GPU_LINEAR_ALLOCATION_REQUEST *linear = &layout->Linear;
+        if (linear->Buffer.flags != (TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE))
+            return STATUS_NOT_SUPPORTED;
+        if (linear->Buffer.bytes > allocation->Bytes ||
+            (UINT64)linear->Pitch * linear->Height > linear->Buffer.bytes ||
+            (UINT64)linear->Width * sizeof(UINT32) > linear->Pitch)
+            return STATUS_INVALID_BUFFER_SIZE;
+        *desc = (TG_GPU_PRIMARY_ALLOCATION_REQUEST) {
+            .Buffer = linear->Buffer, .Format = linear->Format,
+            .Rotation = D3DDDI_ROTATION_IDENTITY, .Width = linear->Width,
+            .Height = linear->Height, .Pitch = linear->Pitch
+        };
+    } else {
+        if (allocation->Bytes < T214_GPU_POST_FB_SIZE)
+            return STATUS_INVALID_BUFFER_SIZE;
+        if (layout->Buffer.bytes != T214_GPU_POST_FB_SIZE)
+            return STATUS_NOT_SUPPORTED;
+        *desc = layout->Primary;
+    }
+    if (desc->Format != D3DDDIFMT_X8R8G8B8 && desc->Format != D3DDDIFMT_A8R8G8B8 &&
+        !(rgba_source && desc->Format == D3DDDIFMT_A8B8G8R8))
         return STATUS_NOT_SUPPORTED;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS TgGpuGetPresentSurfaces(TG_GPU_DEVICE *device,HANDLE source,HANDLE destination,
+    TG_GPU_PRIMARY_ALLOCATION_REQUEST *source_layout,TG_GPU_PRIMARY_ALLOCATION_REQUEST *destination_layout)
+{
+    const TG_GPU_OPEN_ALLOCATION *src = source, *dst = destination;
+    if (!device || !src || !dst || !source_layout || !destination_layout)
+        return STATUS_INVALID_PARAMETER;
+    KIRQL irql;
+    KeAcquireSpinLock(&device->Engine->Lock, &irql);
+    NTSTATUS status = validate_open_access(device, src, FALSE);
+    if (NT_SUCCESS(status))
+        status = validate_open_access(device, dst, TRUE);
+    /* Two device handles and disjoint VAs can still refer to the same backing. */
+    if (NT_SUCCESS(status) && src->Allocation == dst->Allocation)
+        status = STATUS_NOT_SUPPORTED;
+    if (NT_SUCCESS(status))
+        status = copy_surface_layout(src->Allocation, source_layout, TRUE);
+    if (NT_SUCCESS(status))
+        status = copy_surface_layout(dst->Allocation, destination_layout, FALSE);
+    KeReleaseSpinLock(&device->Engine->Lock, irql);
+    return status;
 }
 NTSTATUS TgGpuValidatePagingAllocation(TG_GPU_CONTEXT_ENGINE *e,HANDLE handle,UINT64 offset,UINT64 bytes)
 {
@@ -454,7 +561,7 @@ NTSTATUS TgGpuGetScanoutSurface(TG_GPU_CONTEXT_ENGINE *engine,HANDLE handle,
         return STATUS_INVALID_PARAMETER;
     const TG_GPU_PRIMARY_ALLOCATION_REQUEST *primary=&allocation->Desc.Primary;
     if(primary->Buffer.flags!=(TG_GPU_ALLOCATION_CPU_VISIBLE|TG_GPU_ALLOCATION_DISPLAY_PRIMARY) ||
-        primary->Buffer.bytes!=T214_GPU_POST_FB_SIZE ||
+        primary->Buffer.bytes!=(UINT64)primary->Pitch*primary->Height ||
         (primary->Format!=D3DDDIFMT_X8R8G8B8 && primary->Format!=D3DDDIFMT_A8R8G8B8))
         return STATUS_NOT_SUPPORTED;
     /* No engine spin lock here: this immutable object is retained by the OS,
@@ -470,6 +577,27 @@ NTSTATUS APIENTRY TgGpuDdiGetStandardAllocationDriverData(HANDLE context,
     PAGED_CODE();
     if (!adapter || !args || args->PhysicalAdapterIndex)
         return STATUS_INVALID_PARAMETER;
+    if (args->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE) {
+        /* A windowed blit may stage the back buffer for a CPU read. WDDM
+         * fixes the staging format to X8R8G8B8 and supplies its dimensions. */
+        args->AllocationPrivateDriverDataSize = sizeof(TG_GPU_LINEAR_ALLOCATION_REQUEST);
+        args->ResourcePrivateDriverDataSize = 0;
+        if (!args->pAllocationPrivateDriverData)
+            return STATUS_SUCCESS;
+        D3DKMDT_STAGINGSURFACEDATA *surface = args->pCreateStagingSurfaceData;
+        if (!surface)
+            return STATUS_INVALID_PARAMETER;
+        TG_GPU_LINEAR_ALLOCATION_REQUEST desc = {
+            .Buffer = {TG_GPU_ALLOCATION_ABI, TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE, 0},
+            .Format = D3DDDIFMT_X8R8G8B8, .Width = surface->Width, .Height = surface->Height,
+        };
+        NTSTATUS status = linear_layout(desc.Width, desc.Height, desc.Format, &desc.Pitch, &desc.Buffer.bytes);
+        if (!NT_SUCCESS(status))
+            return status;
+        RtlCopyMemory(args->pAllocationPrivateDriverData, &desc, sizeof(desc));
+        surface->Pitch = desc.Pitch;
+        return STATUS_SUCCESS;
+    }
     if(args->StandardAllocationType==D3DKMDT_STANDARDALLOCATION_GDISURFACE) {
         D3DKMDT_GDISURFACEDATA *gdi=args->pCreateGdiSurfaceData;
         if(!gdi || gdi->Flags.Value)return STATUS_INVALID_PARAMETER;
@@ -503,24 +631,29 @@ NTSTATUS APIENTRY TgGpuDdiGetStandardAllocationDriverData(HANDLE context,
     const UINT width = primary ? args->pCreateSharedPrimarySurfaceData->Width : args->pCreateShadowSurfaceData->Width;
     const UINT height = primary ? args->pCreateSharedPrimarySurfaceData->Height : args->pCreateShadowSurfaceData->Height;
     const D3DDDIFORMAT format = primary ? args->pCreateSharedPrimarySurfaceData->Format : args->pCreateShadowSurfaceData->Format;
-    if (width != T214_DC_PANEL_WIDTH || height != T214_DC_PANEL_HEIGHT ||
+    if (!((width == T214_DC_PANEL_WIDTH && height == T214_DC_PANEL_HEIGHT) ||
+          (shadow && width == T214_DC_PANEL_HEIGHT && height == T214_DC_PANEL_WIDTH) ||
+          (adapter->Engine.DockScanout&&dock_extent(width,height))) ||
         (format != D3DDDIFMT_X8R8G8B8 && format != D3DDDIFMT_A8R8G8B8))
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     TG_GPU_PRIMARY_ALLOCATION_REQUEST request = {
         .Buffer = {
             TG_GPU_ALLOCATION_ABI,
             TG_GPU_ALLOCATION_CPU_VISIBLE | (primary ? TG_GPU_ALLOCATION_DISPLAY_PRIMARY : 0),
-            T214_GPU_POST_FB_SIZE,
+            (UINT64)width*height*4,
         },
         .Format = format,
         .Rotation = D3DDDI_ROTATION_IDENTITY,
         .Width = width, .Height = height, .Pitch = width * sizeof(UINT32),
     };
     if (primary) {
+        const UINT rotation=dock_extent(width,height)?D3DKMDT_VPPR_IDENTITY:adapter->Panel.PathRotation;
+        request.ModeRotation=rotation>=D3DKMDT_VPPR_IDENTITY && rotation<=D3DKMDT_VPPR_ROTATE270?
+            rotation:D3DDDI_ROTATION_IDENTITY;
         request.RefreshRate.Numerator = args->pCreateSharedPrimarySurfaceData->RefreshRate.Numerator;
         request.RefreshRate.Denominator = args->pCreateSharedPrimarySurfaceData->RefreshRate.Denominator;
     } else
-        args->pCreateShadowSurfaceData->Pitch = T214_DC_PANEL_WIDTH * sizeof(UINT32);
+        args->pCreateShadowSurfaceData->Pitch = width * sizeof(UINT32);
     args->AllocationPrivateDriverDataSize = sizeof(request);
     args->ResourcePrivateDriverDataSize = 0;
     if (args->pAllocationPrivateDriverData)

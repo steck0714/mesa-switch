@@ -1,4 +1,245 @@
-# GPU status
+## Current hardware status
+
+The project overview lists the latest published Switch Lite permanent-boot result, the package manifest and the Switch OLED port status. [Hardware status and baseline hashes](../../README.md#hardware-status)
+
+## Switch Lite graphics baseline recorded on 2026-11-20
+
+Windows starts the GM20B with KMD `fc6e8d08`, ARM64 tgd3d `cd352fa8` and NVK `51ff97f6`. On AC-powered boot `84195`, DWM loaded the selected native modules at Code 0. The protected boot tool issued permanent permission for the seven verified component hashes and preserved the previous complete recovery profile. [Qualification for this profile](dxvk-games-20261118/dxgi-copy-cd352fa8/qualification.json) · [Permanent permission and rollback](dxvk-games-20261118/dxgi-copy-cd352fa8/permanent-boot.json) · [第四步交接](SWITCH_GRAPHICS_HANDOFF.md)
+
+Two historical display KMD repairs were retested with the selected native user-mode components. The ARM64 models distinguish the old and corrected results for a context-free MMIO flip and a rotated primary mode-size query. Windows supplied a context for all 171 instrumented no-DMA flips. All 171 primary queries had identity storage and `CheckDisplayMode=0`. Both the candidate and the permanent baseline returned `E_FAIL` on entry to the same exclusive fullscreen window. Their ordinary and 90-degree borderless windows displayed the expected colors and exited normally. The two repairs remain candidates for their target paths. The selected seven-component profile was restored on boot `84936`, after eight requested boots and one additional unexplained restart. Windows started boot `84914` following the last planned restore, then started `84936` approximately 47 seconds later without another shutdown request. Events 41 and 6008 are registered separately in the open-fault ledger. [KMD display trials and restoration](KMD_DISPLAY_CONTRACTS_20261120.json)
+
+The accepted component hashes and open faults are tracked in the repository. Native legacy `SEQUENTIAL` restarted on three separate AC-powered boots. Keep that route out of daily use. For applications with a verified flip path, the legacy `FLIP_SEQUENTIAL` control displayed six frames and matched all 15 desktop samples. An application with no qualified alternative remains a diagnostic workload. The process-scoped WDDM 2.0 candidate also has an open first-Present device-removal fault. [Accepted graphics baseline](graphics-baseline.json) · [Open faults and daily workarounds](open-faults.json) · [Physical test records](LOAD_STABILITY_FOLLOWUP_20261116.json)
+
+The DXGI 1.3 and 1.4 Present1 tables forward optional dirty regions to the runtime through its original context. Both callback tests passed on the Switch in ARM64 and ARM64EC. [Callback qualification](dxvk-games-20261118/present1-dirty-hints-baseline.json)
+
+On boot `82805`, the installed permission tool restored the accepted package after verifying all seven components. DWM loaded the four native user-mode modules. A negative acceptance test for the open presentation faults preserved the existing permanent grant. The desktop stayed at Code 0 on external power throughout installation, restoration and retirement of the previous tool. [Policy and hardware receipts](dxvk-games-20261118/baseline-promotion-gate.json)
+
+On a one-time WDDM 2.0 trial, ARM64 tgd3d `9fb6cef7` accepted the observed Present1 input and passed the original context to the Windows callback. The empty flip window exited normally, and the single-clear window matched all five desktop samples. The six-frame scene returned success on its first two presents and then rebooted. Its trace ended 8.643 ms before the last application call. The accepted package returned to Code 0 with permanent permission on boot `83151`. [Native-window observations and restoration](dxvk-games-20261118/wddm20-present1-native-window.json)
+
+The known-good legacy flip window negotiated DDI `0x000b000f` and DXGI 1.2 on boot `83327`. Its write-through journal recorded entry into the tgd3d Present function, invocation and successful return of the Windows callback, and return from tgd3d on the same drawing thread. The same bytes were read from the Switch after restoring the accepted desktop on boot `83414`. The three earlier legacy SEQUENTIAL interruptions still have no driver record covering their first public call. [Legacy callback qualification and original trace limits](LOAD_STABILITY_FOLLOWUP_20261116.json)
+
+On one-use boot `83590`, the same signed public client presented three single frames using the legacy GM20B flip path. Windows linked each presentation packet to a graphics context and device owned by the drawing process. DWM completed the matching presentation-history token each time. The two clear windows matched all five desktop pixel samples, including the run with the ordinary UMD entry. All observed miniport Present callbacks ran on DWM threads. The accepted seven-component profile returned to Code 0 with permanent permission on boot `83765`. The original legacy sequential restart remains open. [Hardware observations and restoration](LOAD_STABILITY_FOLLOWUP_20261116.json)
+
+The previous ARM64 driver changed all 88 encoded subrectangle pixels and all 748 scaled interior pixels. The complete `e6852733` build passed the original inputs three times. The unscaled copy was exact, the maximum filtered channel error was one, all seven copy cases passed and both displayed color cases matched five desktop samples each. A separate hardware-only FL11_1 draw matched all 589 pixels and a public flip window matched all five samples. The sRGB copy fault is closed. [Physical qualification](dxvk-games-20261118/dxgi-copy-cd352fa8/qualification.json) · [Before-and-after results](dxvk-games-20261118/dxgi-copy-cd352fa8/causal-comparison.json)
+
+The source branch also contains the scoped native WDDM 2.0 Present1 input correction from the `9fb6cef7` trial and the EMC provider/vote repair `454ea62d`. Their combined images have separate hardware acceptance pending. [Merged source and model results](dxvk-games-20261118/dxgi-copy-cd352fa8/merged-source-checks.json)
+
+The three original sequential restarts followed an empty first Present with an UNORM application back buffer. The internal redirection copy at that boundary remains unobserved. The accepted seven-component profile returned to Code 0 with permanent permission on boot `84029`. On that boot both sequential and flip-sequential windows returned `S_OK` to `DXGI_PRESENT_TEST` after leaving the minimized state. Both presentation counters stayed at zero. [Original incidents, status-only tests and restoration](LOAD_STABILITY_FOLLOWUP_20261116.json)
+
+On this kernel the preceding ARM64 UMD `c954304f` obtained a hardware device and context with FL11_1 as its only requested level and matched all 589 triangle readback pixels. The first-Present restart remains under investigation. [Kernel drawing qualification](WINDOW_COPY_BASELINE_20261120.json) · [Presentation observations](LOAD_STABILITY_FOLLOWUP_20261116.json)
+
+## Previous Switch graphics baseline · 2026-11-19
+
+The selected ARM64 combination is KMD `6c86354e`, tgd3d `49fa08a2` and NVK `e563a81d`. The GM20B texture-copy probe verified 28 copied pixels and 63 guard pixels. Native GPU activation is manual pending physical FL11_1 qualification. [Component hashes and hardware readback](dxvk-games-20261118/native-code0-copy-flags.json)
+
+## Previous native 1080p H.264 acceptance
+
+The native D3D11VA decoder returned six 1920×1080 pictures from a 1920×1088 NV12 pool. Every frame matched the software reference. All six Presents completed in a 640×360 desktop window. The final GPU image differed from the reference by at most one value per channel. The paced run lasted 16.093 seconds, including an eight-second final hold. The window closed normally. [1080p evidence and signed component identities](NVDEC_1080_D3D11VA_20261117.json)
+
+The KMD, UMD and ICD used for this video run were `9ef86d7e`, `c8a8eb9a` and `e563a81d`. Fixed 90-degree row scan and the Handheld power configuration were verified after playback. The accepted 720p package remains available for recovery. 2K and 4K native validation and unpaced load stability remain deferred. [Resolution roadmap](NVDEC_INTEGRATION_20261116.json)
+
+### Previous 720p functional acceptance
+
+**The native 720p H.264 functional test passed** on the de8bb90b KMD, c7ef263c UMD and e563a81d ICD. All six NV12 frames matched the independent reference. The GPU-converted pattern appeared on the panel in a 640×360 window. Six Presents, the GPU event, DwmFlush, decoder close and window release completed in the paced run. The client measured 15.109 seconds including an eight-second final hold. [Components, per-frame evidence and physical observation](NVDEC_720_COMPOSITOR_OPEN_20261117.json)
+
+DWM opened both buffers on interface `0xA0009` with a 2560-byte pitch. Two runs without artificial frame holds ended in unexpected restarts. The last persisted record in the light replay was entry into the fifth Present. Continuous playback stability remains open. [Deferred restart observations](LOAD_STABILITY_FOLLOWUP_20261116.json)
+
+### Preceding runtime-window package
+
+On the preceding de8bb90b KMD, 864ff770 UMD and e563a81d ICD, the native 720p H.264 client decoded six frames with exact NV12 output. The first and last 640×360 GPU-converted frames matched the reference within one level per RGB channel. Two runs completed six redirected window flips, the GPU event, DwmFlush, decoder close and normal device destruction. The observed replay showed a black window followed by a full-panel blackout before returning to the desktop. The 720p video window failed physical acceptance. A separate compositor trace captured six DWM OpenResource failures on interface 0xA0009 before residency. That diagnostic boot ended unexpectedly during the final hold. [Component identities, timing, traces and panel observation](NVDEC_720_RUNTIME_WINDOW_20261117.json)
+
+## Earlier five-patch observations
+
+On the selected de8bb90b KMD, 45683c21 UMD and e563a81d ICD, native D3D11VA/NVDEC decoded six 720p H.264 frames with byte-exact NV12 output and retired the decode session. The decode loop took 860 ms. [Six-frame record](NVDEC_720_WINDOW_BOUNDARY_20261117.json)
+
+Two interactive previews produced the same 640×360 first frame through the native D3D11 pixel shader. All 230,400 pixels were within one 8-bit level per RGB channel of an independent reference. The latest run created the swapchain with the factory of the actual decoder device. It entered its first windowed Present and the system restarted without a recorded return. The five-patch package remains selected. Decoded-window composition, physical display and the normal closure of this window path are pending. [GPU readback](NVDEC_720_FIRST_SUBMIT_20261117.json) · [DXGI factory correction and incident](NVDEC_720_DEVICE_FACTORY_20261117.json)
+
+The two-buffer composed-flip client exited on the original boot. Its first 640×360 resource received an allocation, then failed the displayable-resource ownership check before residency. CreateSwapChainForHwnd returned 0x887A0005 before decode or Present. A subsequent unexpected boot occurred after the evidence transfer. The installed five-patch package and power policy were rechecked. [Completed driver trace and runtime boundary](NVDEC_720_COMPOSED_FLIP_20261117.json)
+
+Earlier observations follow.
+
+The active desktop baseline contains all five presentation and ownership patches. After one planned boot, DWM loaded the signed 45683c21 UMD and e563a81d ICD on the de8bb90b KMD. Keep this package selected during subsequent observations. The preceding window and decode results below retain their original component identities. [Active baseline, exact hashes and five patches](TGD3D_PRESENT_BASELINE_20261117.json)
+
+An unexpected restart interrupted the subsequent ordinary-window trial after task dispatch. Window readiness and exit were unobserved. The partial trace yielded zero tgd3d events, and no matching dump was found. DWM loaded the same pair on the next boot, and all eleven installed files matched. The decoded preview was not launched. [Incident and retained baseline](TGD3D_PRESENT_BASELINE_20261117.json)
+
+The presentation and resource ownership fixes are integrated on the controlled video branch. The ARM64 tgd3d and NVK synchronization contract suites passed on the Switch. A 320×240 Win32 cube selected the signed candidate NVK by driver UUID and adapter LUID and completed 120 successful Presents in an 8.19-second process run. DWM retained its installed 3a8ed9ff UMD and 95b97df4 ICD throughout. The candidate UMD still needs ordinary DWM validation. [Integrated commits, build identities and window results](TGD3D_PRESENT_OWNERSHIP_20261117.json)
+
+On November 17, 2026 the Switch decoded six 1280×720 H.264 frames through the Windows D3D11VA runtime and native NVDEC. The synchronous libavcodec client used the codec-provided 17-surface pool. All six Host1x targets completed, the session closed, and all 8,294,400 NV12 bytes matched an independent software decode. The observed run lasted 4.374 seconds including fixture setup and cleanup. [D3D11VA acceptance and component identities](NVDEC_D3D11VA_720_20261117.json)
+
+Media Foundation Source Reader initialized the decoder and its buffers, then failed in its first EndFrame. A separate GPU color conversion and window trial ended in an unexpected system restart. The partial trace includes two native decode completions and preview resource creation. The CSC output, first Present and physical window remain unverified. [Native runs and recovery](NVDEC_D3D11VA_720_20261117.json)
+
+The recovered desktop uses the controlled 3a8ed9ff UMD, de8 KMD and 95b ICD. Interactive desktop settings show 1280×720 at 90°, with a 720×1280 panel signal. The Handheld policy and 85% charge limit are active. Video remains process opt-in. The completed fixed-desktop and vkcube records still apply to their original combination. Higher resolutions await joint acceptance. [Integration version table](NVDEC_INTEGRATION_20261116.json)
+
+Entries below are historical.
+
+**Owner priority update:** repair the current pre-logon reboot first; then complete shader caching and measured ~60 Hz VBlank/presentation pacing before hardware rotation. Idle desktops should submit on demand. The owner explicitly requires native startup to stay enabled and authorizes deploying the next reviewed fix directly for their tests. The SD is currently mounted for offline diagnosis.
+
+**Shader cache implementation (not deployed):** tgd3d now saves/reloads Vulkan
+Shader Object binaries using the branch's existing Windows blob-cache backend.
+SPIR-V/state/layout/driver identities select entries; each hit creates a new
+device-local shader. Incompatible binaries fall back to compilation, while
+creation OOM/device loss stays an error. CPU controls cover a fresh process,
+different devices and keys, failure paths, plus existing backend integrity and
+concurrent-writer tests. Native cache hits, compilation-time improvement and
+~60 Hz display acceptance remain outstanding. The separately frozen
+`9de42c82` standard-surface candidate is still the next startup test; its files
+are not replaced by this cache build.
+
+**Latest installation, November 13, 17:26 UTC:** the selected test baseline is
+`.158 + bit14 + persistent native startup`, `fcc53bf1` CPU-sync UMD and
+`d3423d26` ICD. The actual installed kernel is now `oem94.inf`, SHA256
+`c629328e…`; registration and package hashes pass. KMD patch `b916f531`
+adds explicit persistent `AllowNativeBoot` authorization. No startup/logon
+GPU-switching task or one-use permit is needed. One Windows restart was
+requested at 17:27:36 UTC to verify this path. The owner reported another
+automatic restart before the username appeared. This startup attempt failed;
+there is no post-restart Code 0 or DWM loaded-module proof. Offline recovery of
+a copied SYSTEM hive finds successful persisted initialization-stage statuses,
+which do not establish desktop success. Native startup authorization remains
+enabled at the owner's request. Do not call this stable or claim that the
+earlier Code 43 desktop used tgd3d.
+
+**Next UMD candidate:** accept the frozen KMD's standard primary/shadow
+allocation descriptor when resource-level private data is empty. Preserve the
+consumer's allocation handle, backing and primary identity. The same CPU
+contract fails on the old implementation and passes on the fix; ARM64 and x64
+cross-builds pass. This is an interface correction, not a demonstrated cause
+of the pre-logon restart. KMD, ICD and native boot settings stay unchanged.
+
+**Superseded startup attempts:** the bit14-only kernel `2e4ae808…` installed
+successfully, but its post-logon activation restarted Windows at 16:56:40.
+The owner's subsequent 17:09 boot still returned Code 43: the one-use permit
+returned `STATUS_ACCESS_DENIED` before that StartDevice reached hardware.
+The attempted persistent-grant/permit-rearm task was therefore inadequate
+and has been removed. The replacement KMD's repeated-start control fails
+with the old source (exit 99) and passes with the new source (exit 0), without
+GPU execution. A separate installer identity failure returned success while
+retaining `oem93.inf`; a distinct INF identity corrected it, and installed SYS
+hash verification confirms the replacement. CPU1497600 kHz, fan13 and sleep
+settings remain unchanged. See [the trial record](TGD3D_NATIVE_20261113.md).
+
+**Earlier handoff, November 13, 16:10 UTC:** SSH and the owner's physical
+confirmation show an operable desktop after a real Windows restart. Frozen
+`.158` remains installed with the native gate closed (Code 43); automatic
+enablement is disabled and the one-shot update task is removed. CPU1497600
+kHz, fan13 and display/sleep settings are unchanged. The candidate package
+hashes pass, but four newly copied recovery files were corrupted by the
+interruption. They have been rewritten with WriteThrough/Flush(true) from
+the independently verified prior snapshot; Check-Recovery now passes.
+No second activation, Windows reboot command or `.59` installation was issued.
+
+**November 13, meta-state candidate failed during activation/observation:**
+`d3423d26` restores the common runtime's pipeline-binding mask around NVK
+meta operations. ARM64 CPU controls reproduce VS loss with the old helpers
+(exit 1) and retain the VS with the fix (exit 0). Only the ICD changes in the
+new package; KMD, UMD and helpers are byte-identical to the prior round.
+After one requested PnP device restart, Windows automatically restarted.
+The new ICD's loaded-module proof was not obtained. This attempt is failed;
+the returned state is recorded above. Do not repeat activation or
+claim a Home-page regression pass. The separate bit-14 KMD patch remains
+undeployed. No Windows reboot or `.59` rollback was requested by this chat.
+
+**November 13, 15:44 UTC follow-up failure:** after the successful bounded
+interaction stages, the owner reported a frozen folder window, a desktop
+refresh that closed it, and another freeze on opening a folder again.
+Explorer restarted at 15:42:37 UTC while DWM PID504 remained alive. SSH works;
+memory has 1852 MiB available and 40% commit usage. Explorer private bytes
+remain about 93.1 MiB across the short sample. This does not support immediate
+memory exhaustion, and does not rule out a slower leak. The overall candidate
+is not accepted as stable; stop expanding to pixels/rotation/vkcube while
+investigating the application exception. The five-minute result below remains
+valid only for its recorded interval.
+
+**November 13, 15:35 UTC desktop result:** the `fcc53bf1` CPU-sync UMD
+has passed the physical 30-second static, 60-second window and five-minute
+interaction stages on the unchanged frozen `.158` KMD / `7c677212` ICD.
+The owner confirmed the moving/resizing/occluding/minimizing/restoring window,
+Start menu, quick settings and CPU/fan program were all visible and operable.
+They subsequently reported several manual weather/browser attempts were normal.
+This passed the bounded desktop stage, not sustained stability or proof of the
+previous freeze's root cause. The bidirectional GPU bridge remains disabled in this diagnostic
+binary and has not passed; the repository default remains enabled.
+Known-pixel, hardware rotation and vkcube acceptance remain outstanding.
+
+**Earlier separate source candidate (subsequently installed at 16:55 UTC):** the GM20B golden context now applies NVK's
+shader-object output-exception policy by clearing only `0x419e44` bit 14.
+The real-NETB model fails before the fix and passes after it; the changed
+ARM64 kernel translation unit compiles. This KMD change was not deployed during
+the five-minute desktop result above. Its later installation does not establish stability. See
+[the context-policy review](GR_HELPER_LOADS.md#november-13-shader-object-output-exception-policy).
+
+**November 13, 15:08 UTC DDI fix:** device-loss notifications now use
+`D3DDDIERR_DEVICEREMOVED` at SetErrorCb instead of DXGI API error codes.
+Shader creation preserves Vulkan host/device OOM and device-loss status; a lost
+device cannot compile another variant or reuse a cached one. The new callback
+assertion fails with the old source and passes with the fix. ARM64 CPU controls
+and ARM64/x64 cross-builds pass. This corrects failure propagation, not the cause
+of the weather/page-close freeze. The running `.158` CPU-sync UMD is unchanged;
+the unbounded teardown wait is still unresolved.
+
+**November 13 shader audit:** the owner also reports freezing when closing a
+web page, with large-area changes appearing easier to trigger. Shader execution
+and shared-surface retirement remain hypotheses, not established causes.
+The four CPU fixtures (VS, PS, sampled PS with CB13, and a loop/indexing/clip PS)
+pass SPIR-V validation and production NVK/NAK SM53 compilation. No GPU execution
+or new desktop acceptance is implied. The compiler control opens no adapter or
+KMT device; the running `.158`/CPU-sync package has not been replaced.
+
+**November 13, 12:54 UTC source fix:** failed shader creation now destroys its
+token/signature storage before reporting the error; the runtime never calls
+DestroyShader for a failed handle. A production-DDI failure injection fails
+against the previous shader source and passes with the fix, observing actual
+deallocations before SetErrorCb. ARM64 and x64 cross-builds pass; the ARM64 CPU
+controls pass. This is not a GPU/NAK execution or weather-flyout stability result.
+The fix has not replaced the owner's running UMD.
+
+**Current device handoff (November 13, 12:51 UTC):** the installed default-start
+package's restore entry had removed its startup task and returned `.158` to
+Code 43. Re-registering the task and starting it once on the existing Windows
+boot succeeded: Code 0, hardware/panel 0, task exit 0, and DWM PID 484 plus
+Explorer and shell processes load TegraGpuD3DVk.dll. The logon trigger is
+registered again. CPU-sync UMD remains `d06e29e2`; the new shader fix is not
+deployed. No new physical stability acceptance or Windows reboot is claimed.
+
+**Latest owner report:** opening the large weather flyout can freeze/restart
+the machine before it appears or while only part is visible. This follows
+the requested CPU-sync activation; the post-activation DWM module query did
+not complete, so retain that observation separately from loaded-module proof.
+CPU-sync mode is not accepted as stable. The requested package enables tgd3d
+after logon, still with the bridge disabled. Self-review must focus on this chat's tgd3d
+changes; no further unchanged-build comparisons or new dump searches.
+
+**Earlier device handoff (November 13, 12:14 UTC):** the owner requested
+manual testing with the unfixed bidirectional bridge disabled. Frozen `.158`
+is active (Code 0, hardware/panel status 0) with CPU-sync UMD `d06e29e2`
+(`b3ba7de9…`). Automatic trial/recovery tasks and trace sessions were stopped;
+Windows was not rebooted. Leave the device to the owner until they hand it
+back. Source/audit work may continue. The bridge's implementation has not
+been fixed; the repository default remains GPU bridging, and this explicit
+CPU-control build is the current manual hardware configuration.
+
+**November 13, tgd3d-vulkan update:** native tgd3d has produced a usable portrait
+desktop, but stability has failed. The latest `94cc811a` trial passed its short
+physical static observation and then unexpectedly restarted before the colored
+window appeared. `.59 / Code0` and the original display configuration were
+verified at 10:03:56 UTC and the owner confirmed usable output. The owner now
+requests source comparison and a single-variable synchronous submission control,
+not further dump/log investigation. Keep CPU **1497600 kHz**, fan
+driver **13**, the current sleep settings and the dynamic **512 MiB** GPU budget.
+The older CPU/fan values and parallel-chat workflow below are historical, not
+current instructions. This branch owns native tests and recovery; `main` is paused.
+**Latest recovery policy:** retain the active frozen `.158` after testing.
+Do not schedule automatic recovery or reboot after a stage or its failure;
+manual recovery remains available and does not reinstall `.59`.
+The CPU-sync diagnostic completed one short window trial (eight moves and
+eight resizes; the owner confirmed the window appeared). This is a comparison,
+not a root-cause fix. The GPU fence bridge remains enabled by default.
+See [the full tgd3d trial record](TGD3D_NATIVE_20261113.md) for frozen hashes,
+the separate `.59` collection-process OOM incident, and current diagnostic work.
+Those earlier rounds obtained no five-minute desktop acceptance. The later
+`fcc53bf1` result is recorded above; pixel, rotation and vkcube remain unaccepted.
+
+## Historical status before the November 13 tgd3d trials
 
 **Historical stabilization work:** the ten commits from
 `stabilize/native-desktop-153` are merged into `main`. Their five source fixes

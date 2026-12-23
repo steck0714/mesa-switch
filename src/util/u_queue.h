@@ -269,6 +269,14 @@ void util_queue_add_job(struct util_queue *queue,
                         util_queue_execute_func execute,
                         util_queue_execute_func cleanup,
                         const size_t job_size);
+/* Optional work only: on false, the caller still owns job and fence is
+ * unchanged. Never waits for queue space; required jobs use add_job above. */
+bool util_queue_try_add_job(struct util_queue *queue,
+                            void *job,
+                            struct util_queue_fence *fence,
+                            util_queue_execute_func execute,
+                            util_queue_execute_func cleanup,
+                            const size_t job_size);
 void util_queue_drop_job(struct util_queue *queue,
                          struct util_queue_fence *fence);
 

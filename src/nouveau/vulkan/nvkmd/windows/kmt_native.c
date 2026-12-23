@@ -12,6 +12,8 @@
 #include <wchar.h>
 #include "allocation_abi.h"
 #include "submit_abi.h"
+#include "native_payload.h"
+#include "../../../../util/u_win32_error.h"
 
 /* Keep the failing API/NTSTATUS before cleanup, even when a desktop process
  * has no stderr or Vulkan debug messenger. One debugger message per failure. */
@@ -81,20 +83,127 @@ tg_kmt_close_device(struct tg_kmt_device *dev)
    if (dev->paging_queue) {
       D3DDDI_DESTROYPAGINGQUEUE queue = { .hPagingQueue = dev->paging_queue };
       status = D3DKMTDestroyPagingQueue(&queue);
+      if (status >= 0) {
+         dev->paging_queue = 0;
+         dev->paging = (struct tg_kmt_fence){0};
+      }
    }
    if (dev->handle) {
       const D3DKMT_DESTROYDEVICE device = { .hDevice = dev->handle };
       LONG next = D3DKMTDestroyDevice(&device);
       if (status >= 0)
          status = next;
+      if (next >= 0) {
+         dev->handle = dev->paging_queue = 0;
+         dev->paging = (struct tg_kmt_fence){0};
+         dev->allocated = 0;
+      }
    }
-   if (dev->adapter) {
+   if (dev->adapter && !dev->handle) {
       const D3DKMT_CLOSEADAPTER adapter = { .hAdapter = dev->adapter };
       LONG next = D3DKMTCloseAdapter(&adapter);
       if (status >= 0)
          status = next;
+      if (next >= 0)
+         dev->adapter = 0;
    }
-   *dev = (struct tg_kmt_device){0};
+   if (!dev->handle && !dev->adapter)
+      *dev = (struct tg_kmt_device){0};
+   return status;
+}
+
+LONG
+tg_kmt_query_video_memory(const struct tg_gpu_adapter_info *info,
+                          struct tg_kmt_video_memory groups[TG_KMT_MEMORY_GROUPS])
+{
+   _Static_assert(TG_KMT_MEMORY_LOCAL == D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL &&
+                  TG_KMT_MEMORY_NON_LOCAL == D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                  "segment group ABI");
+   struct tg_kmt_video_memory result[TG_KMT_MEMORY_GROUPS] = {0};
+   memset(groups, 0, sizeof(result));
+   D3DKMT_OPENADAPTERFROMLUID open = {
+      .AdapterLuid = { .LowPart = info->luid_low, .HighPart = info->luid_high },
+   };
+   LONG status = D3DKMTOpenAdapterFromLuid(&open);
+   if (status < 0)
+      return status;
+
+   for (UINT group = 0; group < TG_KMT_MEMORY_GROUPS && status >= 0; group++) {
+      /* A null hProcess selects the calling process (d3dkmthk.h). */
+      D3DKMT_QUERYVIDEOMEMORYINFO query = {
+         .hAdapter = open.hAdapter,
+         .MemorySegmentGroup = (D3DKMT_MEMORY_SEGMENT_GROUP)group,
+      };
+      status = D3DKMTQueryVideoMemoryInfo(&query);
+      result[group] = (struct tg_kmt_video_memory) {
+         .budget = query.Budget, .usage = query.CurrentUsage,
+         .reservation = query.CurrentReservation,
+         .available_for_reservation = query.AvailableForReservation,
+      };
+   }
+   const D3DKMT_CLOSEADAPTER close = { .hAdapter = open.hAdapter };
+   const LONG closed = D3DKMTCloseAdapter(&close);
+   if (status >= 0)
+      status = closed;
+   if (status >= 0)
+      memcpy(groups, result, sizeof(result));
+   return status;
+}
+
+LONG
+tg_kmt_query_memory(const struct tg_gpu_adapter_info *info, struct tg_gpu_memory_info *memory)
+{
+   memset(memory, 0, sizeof(*memory));
+   /* Zero past the header: an older KMD writes only the parts it knows. */
+   struct tg_gpu_adapter_memory_info reply = {0};
+   reply.display.engines.resource.base = (struct tg_gpu_adapter_info) {
+      .version = TG_GPU_ADAPTER_ABI, .size = sizeof(struct tg_gpu_adapter_info),
+   };
+   D3DKMT_OPENADAPTERFROMLUID open = {
+      .AdapterLuid = { .LowPart = info->luid_low, .HighPart = info->luid_high },
+   };
+   LONG status = D3DKMTOpenAdapterFromLuid(&open);
+   if (status < 0)
+      return status;
+   D3DKMT_QUERYADAPTERINFO query = {
+      .hAdapter = open.hAdapter, .Type = KMTQAITYPE_UMDRIVERPRIVATE,
+      .pPrivateDriverData = &reply, .PrivateDriverDataSize = sizeof(reply),
+   };
+   status = D3DKMTQueryAdapterInfo(&query);
+   const D3DKMT_CLOSEADAPTER close = { .hAdapter = open.hAdapter };
+   const LONG closed = D3DKMTCloseAdapter(&close);
+   if (status >= 0)
+      status = closed;
+   if (status >= 0)
+      *memory = reply.memory;
+   return status;
+}
+
+LONG
+tg_kmt_query_segment(const struct tg_gpu_adapter_info *info, uint32_t segment,
+                     struct tg_kmt_segment_statistics *statistics)
+{
+   *statistics = (struct tg_kmt_segment_statistics){0};
+   /* Too large for a small stack; the layout is the SDK's. */
+   D3DKMT_QUERYSTATISTICS *query = calloc(1, sizeof(*query));
+   if (!query)
+      return TG_KMT_NO_MEMORY;
+   query->Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+   query->AdapterLuid.LowPart = info->luid_low;
+   query->AdapterLuid.HighPart = info->luid_high;
+   query->QuerySegment.SegmentId = segment;
+   const LONG status = D3DKMTQueryStatistics(query);
+   if (status >= 0) {
+      const D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION *s =
+         &query->QueryResult.SegmentInformation;
+      statistics->commit_limit = s->CommitLimit;
+      statistics->committed = s->BytesCommitted;
+      statistics->resident = s->BytesResident;
+      statistics->aperture = s->Aperture;
+      memcpy(&statistics->properties, &s->SegmentProperties,
+             sizeof(statistics->properties));
+   }
+   free(query);
    return status;
 }
 
@@ -128,7 +237,7 @@ tg_kmt_wait_fences(const struct tg_kmt_device *dev, uint32_t count,
    const HANDLE event = timeout_ms == INFINITE ?
                         NULL : CreateEventW(NULL, FALSE, FALSE, NULL);
    if (timeout_ms != INFINITE && !event)
-      return TG_KMT_NO_MEMORY;
+      return util_win32_error_to_ntstatus(GetLastError());
    const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU args = {
       .hDevice = dev->handle, .ObjectCount = count,
       .ObjectHandleArray = handles, .FenceValueArray = values,
@@ -139,7 +248,8 @@ tg_kmt_wait_fences(const struct tg_kmt_device *dev, uint32_t count,
       if (status >= 0) {
          DWORD result = WaitForSingleObject(event, timeout_ms);
          status = result == WAIT_OBJECT_0 ? 0 :
-                  result == WAIT_TIMEOUT ? TG_KMT_TIMEOUT : TG_KMT_DEVICE_REMOVED;
+                   result == WAIT_TIMEOUT ? TG_KMT_TIMEOUT :
+                   util_win32_error_to_ntstatus(GetLastError());
       }
       CloseHandle(event);
    }
@@ -149,9 +259,15 @@ tg_kmt_wait_fences(const struct tg_kmt_device *dev, uint32_t count,
 static LONG
 wait_paging(const struct tg_kmt_device *dev, uint64_t target)
 {
-   if (dev->paging.value && *dev->paging.value >= target)
+   const uint64_t completed = dev->paging.value ? *dev->paging.value : 0;
+   if (completed == UINT64_MAX || target == UINT64_MAX)
+      return TG_KMT_DEVICE_REMOVED;
+   if (!target || (dev->paging.value && completed >= target))
       return 0;
-   return tg_kmt_wait_fences(dev, 1, &dev->paging.handle, &target, false, INFINITE);
+   LONG status = tg_kmt_wait_fences(dev, 1, &dev->paging.handle, &target, false, INFINITE);
+   if (status >= 0 && dev->paging.value && *dev->paging.value == UINT64_MAX)
+      return TG_KMT_DEVICE_REMOVED;
+   return status;
 }
 
 static bool
@@ -190,6 +306,8 @@ allocate_memory(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible,
    if (size > UINT64_MAX - (TG_KMT_PAGE_SIZE - 1))
       return TG_KMT_NO_VIDEO_MEMORY;
    size = (size + TG_KMT_PAGE_SIZE - 1) & ~(TG_KMT_PAGE_SIZE - 1);
+   if (cpu_visible && size > SIZE_MAX)
+      return TG_KMT_NO_MEMORY;
    if (!charge_memory(dev, size))
       return TG_KMT_NO_VIDEO_MEMORY;
 
@@ -662,26 +780,178 @@ tg_kmt_signal_gpu(uint32_t context, uint32_t count, const uint32_t *handles,
    return D3DKMTSignalSynchronizationObjectFromGpu(&args);
 }
 
+/* All callers validate the metadata before entering this SDK-only helper. */
+static LONG
+submit_command_payload(uint32_t context, uint64_t address, uint32_t bytes,
+                       const void *payload, uint32_t payload_bytes,
+                       uint32_t count, const uint32_t *allocations)
+{
+   D3DKMT_SUBMITCOMMAND args = {
+      .NumPrimaries = count,
+      .Commands = address, .CommandLength = bytes,
+      .BroadcastContextCount = 1, .BroadcastContext = { context },
+      .pPrivateDriverData = (void *)payload, .PrivateDriverDataSize = payload_bytes,
+   };
+   if (count)
+      memcpy(args.WrittenPrimaries, allocations, count * sizeof(*allocations));
+   return D3DKMTSubmitCommand(&args);
+}
+
+LONG
+tg_kmt_submit_payload(uint32_t context, uint64_t address,
+                      const void *payload, uint32_t payload_bytes,
+                      uint32_t count, const uint32_t *allocations)
+{
+   const uint32_t bytes = tg_native_payload_command_bytes(context, address,
+      payload, payload_bytes, count, allocations, D3DDDI_MAX_WRITTEN_PRIMARIES);
+   if (!bytes)
+      return TG_KMT_INVALID_PARAMETER;
+   MemoryBarrier();
+   return submit_command_payload(context, address, bytes, payload, payload_bytes,
+                                 count, allocations);
+}
+
+LONG
+tg_kmt_submit_indirect(uint32_t context, uint64_t address, const void *words,
+                       uint32_t bytes,
+                       const struct tg_gpu_submit_indirect *indirect,
+                       uint32_t count, const uint32_t *allocations)
+{
+   if (!words || !tg_native_submit_valid(context, address, bytes, indirect,
+                                        count, allocations, D3DDDI_MAX_WRITTEN_PRIMARIES))
+      return TG_KMT_INVALID_PARAMETER;
+
+   const uint32_t header_bytes = sizeof(struct tg_gpu_submit_request) +
+      (indirect ? sizeof(*indirect) : 0u);
+   const uint32_t size = header_bytes + bytes;
+   uint8_t *payload = malloc(size);
+   if (!payload)
+      return TG_KMT_NO_MEMORY;
+   tg_native_payload_write_header(payload, bytes, indirect);
+   MemoryBarrier();
+   memcpy(payload + header_bytes, words, bytes);
+   LONG status = submit_command_payload(context, address, bytes, payload, size,
+                                        count, allocations);
+   free(payload);
+   return status;
+}
+
+LONG
+tg_kmt_submit_primaries(uint32_t context, uint64_t address, const void *words,
+                       uint32_t bytes, uint32_t count, const uint32_t *allocations)
+{
+   return tg_kmt_submit_indirect(context, address, words, bytes, NULL, count, allocations);
+}
+
 LONG
 tg_kmt_submit(uint32_t context, uint64_t address, const void *words, uint32_t bytes)
 {
-   if (!context || !address || !words || !bytes || (bytes & 3) || bytes > TG_GPU_SUBMIT_MAX_BYTES)
+   return tg_kmt_submit_primaries(context, address, words, bytes, 0, NULL);
+}
+
+LONG
+tg_kmt_close_runtime_alias(const struct tg_kmt_device *dev, struct tg_kmt_runtime_alias *alias)
+{
+   if (!dev || !alias || (alias->device && alias->device != dev->handle))
       return TG_KMT_INVALID_PARAMETER;
-   const uint32_t size = sizeof(struct tg_gpu_submit_request) + bytes;
-   struct tg_gpu_submit_request *request = malloc(size);
-   if (!request)
-      return TG_KMT_NO_MEMORY;
-   *request = (struct tg_gpu_submit_request) {
-      .version = TG_GPU_SUBMIT_ABI, .size = size, .command_bytes = bytes,
+   if (!alias->resource && !alias->allocation) {
+      *alias = (struct tg_kmt_runtime_alias){0};
+      return 0;
+   }
+   const D3DKMT_DESTROYALLOCATION2 destroy = {
+      .hDevice = dev->handle, .hResource = alias->resource,
+      .AllocationCount = alias->resource ? 0 : 1,
+      .phAllocationList = alias->resource ? NULL : &alias->allocation,
    };
-   MemoryBarrier();
-   memcpy(request + 1, words, bytes);
-   const D3DKMT_SUBMITCOMMAND args = {
-      .Commands = address, .CommandLength = bytes,
-      .BroadcastContextCount = 1, .BroadcastContext = { context },
-      .pPrivateDriverData = request, .PrivateDriverDataSize = size,
+   LONG status = D3DKMTDestroyAllocation2(&destroy);
+   if (status >= 0)
+      *alias = (struct tg_kmt_runtime_alias){0};
+   return status;
+}
+
+LONG
+tg_kmt_open_runtime_alias(struct tg_kmt_device *dev, uint32_t resource,
+                          uint64_t expected_bytes, struct tg_kmt_runtime_alias *alias)
+{
+   if (!dev || !dev->handle || !resource || !alias || alias->device || alias->resource ||
+       alias->allocation || !expected_bytes || (expected_bytes & (TG_KMT_PAGE_SIZE - 1)))
+      return TG_KMT_INVALID_PARAMETER;
+   HANDLE handle = NULL;
+   LONG status = export_object_win32(resource, NULL,
+      STANDARD_RIGHTS_READ | SHARED_ALLOCATION_WRITE, NULL, &handle);
+   if (status < 0)
+      return status; /* Do not fall back to a foreign device's allocation. */
+   if (!handle)
+      return TG_KMT_INVALID_PARAMETER;
+   D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE query = {
+      .hDevice = dev->handle, .hNtHandle = handle,
    };
-   LONG status = D3DKMTSubmitCommand(&args);
-   free(request);
+   status = D3DKMTQueryResourceInfoFromNtHandle(&query);
+   void *runtime_data = NULL, *resource_data = NULL, *allocation_data = NULL;
+   if (status < 0)
+      goto done;
+   /* This transport is only for one validated Tegra allocation. Runtime
+    * private data is opaque; bound each returned length before allocation. */
+   if (query.NumAllocations != 1 || query.PrivateRuntimeDataSize > 1024 * 1024 ||
+       query.ResourcePrivateDriverDataSize > 4096 ||
+       query.TotalPrivateDriverDataSize < sizeof(struct tg_gpu_allocation_request) ||
+       query.TotalPrivateDriverDataSize > 4096) {
+      status = TG_KMT_INVALID_PARAMETER;
+      goto done;
+   }
+   runtime_data = calloc(1, query.PrivateRuntimeDataSize ? query.PrivateRuntimeDataSize : 1);
+   resource_data = calloc(1, query.ResourcePrivateDriverDataSize ? query.ResourcePrivateDriverDataSize : 1);
+   allocation_data = calloc(1, query.TotalPrivateDriverDataSize);
+   if (!runtime_data || !resource_data || !allocation_data) {
+      status = TG_KMT_NO_MEMORY;
+      goto done;
+   }
+   D3DDDI_OPENALLOCATIONINFO2 info = {0};
+   D3DKMT_OPENRESOURCEFROMNTHANDLE open = {
+      .hDevice = dev->handle, .hNtHandle = handle,
+      .NumAllocations = 1, .pOpenAllocationInfo2 = &info,
+      .PrivateRuntimeDataSize = query.PrivateRuntimeDataSize, .pPrivateRuntimeData = runtime_data,
+      .ResourcePrivateDriverDataSize = query.ResourcePrivateDriverDataSize,
+      .pResourcePrivateDriverData = resource_data,
+      .TotalPrivateDriverDataBufferSize = query.TotalPrivateDriverDataSize,
+      .pTotalPrivateDriverDataBuffer = allocation_data,
+   };
+   status = D3DKMTOpenResourceFromNtHandle(&open);
+   *alias = (struct tg_kmt_runtime_alias) {dev->handle, open.hResource, info.hAllocation};
+   if (status < 0)
+      goto unwind;
+   const uintptr_t begin = (uintptr_t)allocation_data, data = (uintptr_t)info.pPrivateDriverData;
+   const uint32_t private_bytes = query.TotalPrivateDriverDataSize;
+   status = TG_KMT_INVALID_PARAMETER;
+   if (!alias->resource || !alias->allocation ||
+       open.TotalPrivateDriverDataBufferSize != private_bytes ||
+       open.PrivateRuntimeDataSize != query.PrivateRuntimeDataSize ||
+       open.ResourcePrivateDriverDataSize != query.ResourcePrivateDriverDataSize ||
+       info.PrivateDriverDataSize < sizeof(struct tg_gpu_allocation_request) ||
+       data < begin || data - begin > private_bytes ||
+       info.PrivateDriverDataSize > private_bytes - (data - begin))
+      goto unwind;
+   struct tg_gpu_allocation_request storage;
+   memcpy(&storage, info.pPrivateDriverData, sizeof(storage));
+   if (storage.version != TG_GPU_ALLOCATION_ABI || storage.bytes != expected_bytes ||
+       (storage.flags & ~(TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_DISPLAY_PRIMARY |
+                          TG_GPU_ALLOCATION_LINEAR_SURFACE)))
+      goto unwind;
+   D3DDDI_MAKERESIDENT resident = {
+      .hPagingQueue = dev->paging_queue, .NumAllocations = 1,
+      .AllocationList = &alias->allocation,
+   };
+   status = D3DKMTMakeResident(&resident);
+   if (status >= 0)
+      status = wait_paging(dev, resident.PagingFenceValue);
+   if (status < 0) {
+unwind:;
+      LONG cleanup = tg_kmt_close_runtime_alias(dev, alias);
+      if (cleanup < 0)
+         status = cleanup; /* Keep failed-close ownership in alias. */
+   }
+done:
+   free(allocation_data); free(resource_data); free(runtime_data);
+   CloseHandle(handle);
    return status;
 }

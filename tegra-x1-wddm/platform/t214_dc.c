@@ -35,18 +35,16 @@ bool tg_t214_dc_get_layout(enum tg_t214_dc_rotation rotation, struct tg_t214_dc_
     const bool column = rotation == TG_T214_DC_CCW90 || rotation == TG_T214_DC_CCW270;
     const bool reverse_x = rotation == TG_T214_DC_CCW90 || rotation == TG_T214_DC_CCW180;
     const bool reverse_y = rotation == TG_T214_DC_CCW180 || rotation == TG_T214_DC_CCW270;
-    /* Column scan exchanges source axes before prescaling. For these full-panel
-     * layouts, the output-axis prescaled size and unit DDA stay unchanged. */
     const uint32_t width = column ? T214_DC_PANEL_HEIGHT : T214_DC_PANEL_WIDTH;
     const uint32_t height = column ? T214_DC_PANEL_WIDTH : T214_DC_PANEL_HEIGHT;
-    *layout = (struct tg_t214_dc_layout){
-        .width = width, .height = height, .pitch = width * 4u,
-        .options = (column ? T214_DC_WIN_SCAN_COLUMN : 0) |
-            (reverse_x ? T214_DC_WIN_H_DECREMENT : 0) |
-            (reverse_y ? T214_DC_WIN_V_DECREMENT : 0),
-        .h_offset = reverse_x ? width * 4u - 1 : 0,
-        .v_offset = reverse_y ? height - 1 : 0,
-    };
+    /* Full-panel column fetch swaps source axes before prescaling. Output
+     * geometry and unit DDA stay fixed. NVIDIA T210's packed-pixel decrement
+     * origin is the last BYTE of the row, not the last pixel's first byte. */
+    *layout = (struct tg_t214_dc_layout){width, height, width * 4u,
+        (column ? T214_DC_WIN_SCAN_COLUMN : 0) |
+        (reverse_x ? T214_DC_WIN_H_DECREMENT : 0) |
+        (reverse_y ? T214_DC_WIN_V_DECREMENT : 0),
+        reverse_x ? width * 4u - 1 : 0, reverse_y ? height - 1 : 0};
     return true;
 }
 
@@ -102,12 +100,14 @@ enum tg_t214_dc_result tg_t214_dc_acquire(struct tg_t214_dc *dc,
     uint32_t enable = read_reg(io, T214_DC_INT_ENABLE);
     if ((mask & enable) || ((mask | enable) & T214_DC_VBLANK_INT))
         return TG_T214_DC_BUSY;
-    if (!tg_t214_dc_has_boot_mode(io) || active_address(io, NULL) != T214_GPU_POST_FB_BASE)
+    bool boot_visible;
+    if (!tg_t214_dc_has_boot_mode(io) || active_address(io, &boot_visible) != T214_GPU_POST_FB_BASE)
         return TG_T214_DC_MODE_MISMATCH;
 
     uint32_t act = read_reg(io, T214_DC_REG_ACT_CONTROL);
     dc->io = *io;
     dc->boot_hcounter = (act & T214_DC_WIN_A_HCOUNTER) != 0;
+    dc->boot_visible = boot_visible;
     dc->vblank = false;
     dc->owned = true;
     if (dc->boot_hcounter) {
@@ -137,14 +137,47 @@ void tg_t214_dc_set_vblank(struct tg_t214_dc *dc, bool enabled)
     dc->vblank = enabled;
 }
 
+uint32_t tg_t214_dc_ack_interrupt(struct tg_t214_dc *dc)
+{
+    if (!dc->owned)
+        return 0;
+    const struct tg_t214_dc_io *io = &dc->io;
+    uint32_t pending = read_reg(io, T214_DC_INT_STATUS);
+    if (!pending || pending == UINT32_MAX)
+        return 0;
+    const uint32_t expected = dc->vblank ? T214_DC_VBLANK_INT : 0;
+    uint32_t observed = pending;
+    if (pending & ~expected) {
+        /* Acquire requires no effective IRQ routes. An unexpected source can
+         * drive the owned DC line only when both MASK and ENABLE are set.
+         * Preserve masked status (notably Aula's polled FRAME_END), producer
+         * enables, and unrelated routes when both route reads are valid. */
+        const uint32_t mask = read_reg(io, T214_DC_INT_MASK);
+        const uint32_t enable = read_reg(io, T214_DC_INT_ENABLE);
+        if (mask == UINT32_MAX || enable == UINT32_MAX) {
+            /* Report the observed anomaly, but W1C only our owned status:
+             * Aula polls FRAME_END independently of interrupt delivery. */
+            write_reg(io, T214_DC_INT_MASK, expected);
+            pending &= expected;
+            ++dc->invalid_route_count;
+        } else {
+            pending &= mask & enable;
+            observed = pending;
+            const uint32_t unexpected = pending & ~expected;
+            if (unexpected)
+                write_reg(io, T214_DC_INT_MASK, mask & ~unexpected);
+        }
+    }
+    if (pending) {
+        write_reg(io, T214_DC_INT_STATUS, pending);
+        (void)read_reg(io, T214_DC_INT_STATUS);
+    }
+    return observed;
+}
+
 bool tg_t214_dc_ack_vblank(struct tg_t214_dc *dc)
 {
-    const struct tg_t214_dc_io *io = &dc->io;
-    if (!dc->owned || !dc->vblank || !(read_reg(io, T214_DC_INT_STATUS) & T214_DC_VBLANK_INT))
-        return false;
-    write_reg(io, T214_DC_INT_STATUS, T214_DC_VBLANK_INT);
-    (void)read_reg(io, T214_DC_INT_STATUS);
-    return true;
+    return (tg_t214_dc_ack_interrupt(dc) & T214_DC_VBLANK_INT) && dc->vblank;
 }
 
 uint64_t tg_t214_dc_active_address(struct tg_t214_dc *dc)
@@ -176,23 +209,38 @@ bool tg_t214_dc_latched_surface(const struct tg_t214_dc *dc, struct tg_t214_dc_s
     const uint32_t pitch = read_reg(io, T214_DC_WIN_A_STRIDE) & 0xffffu;
     const uint32_t h_offset = read_reg(io, T214_DC_WIN_A_H_OFFSET);
     const uint32_t v_offset = read_reg(io, T214_DC_WIN_A_V_OFFSET);
+    const bool geometry =
+        read_reg(io, T214_DC_WIN_A_BYTE_SWAP) == 0 &&
+        read_reg(io, T214_DC_WIN_A_BUFFER) == 0 &&
+        read_reg(io, T214_DC_WIN_A_COLOR) == T214_DC_COLOR_BGRA8888 &&
+        read_reg(io, T214_DC_WIN_A_POSITION) == 0 &&
+        read_reg(io, T214_DC_WIN_A_SIZE) == T214_DC_PANEL_ACTIVE &&
+        read_reg(io, T214_DC_WIN_A_PRESCALED) == T214_DC_PANEL_PRESCALED &&
+        read_reg(io, T214_DC_WIN_A_H_INITIAL_DDA) == 0 &&
+        read_reg(io, T214_DC_WIN_A_V_INITIAL_DDA) == 0 &&
+        read_reg(io, T214_DC_WIN_A_DDA) == T214_DC_DDA_IDENTITY &&
+        read_reg(io, T214_DC_WIN_A_SURFACE_KIND) == 0;
     write_reg(io, T214_DC_STATE_ACCESS, access);
     (void)read_reg(io, T214_DC_STATE_ACCESS);
+    if (!geometry || (address & 0xfffu) || address < 0x80000000u ||
+        address > (UINT64_C(1) << 32) - T214_GPU_POST_FB_SIZE ||
+        (read_reg(io, T214_DC_STATE_CONTROL) & T214_DC_WIN_A_ACT_REQ))
+        return false;
     for (unsigned r = TG_T214_DC_IDENTITY; r <= TG_T214_DC_CCW270; ++r) {
         struct tg_t214_dc_layout layout;
         (void)tg_t214_dc_get_layout((enum tg_t214_dc_rotation)r, &layout);
-        if ((options & T214_DC_WIN_ROTATION_MASK) == layout.options && pitch == layout.pitch &&
-            h_offset == layout.h_offset && v_offset == layout.v_offset) {
-            *scanout = (struct tg_t214_dc_scanout){address, (enum tg_t214_dc_rotation)r,
-                (options & T214_DC_WIN_ENABLE) != 0};
+        if ((options & T214_DC_WIN_TRANSFORM_BITS) == layout.options &&
+            pitch == layout.pitch && h_offset == layout.h_offset && v_offset == layout.v_offset) {
+            *scanout = (struct tg_t214_dc_scanout){address,
+                (options & T214_DC_WIN_ENABLE) != 0, (enum tg_t214_dc_rotation)r};
             return true;
         }
     }
     return false;
 }
 
-enum tg_t214_dc_result tg_t214_dc_queue_surface(struct tg_t214_dc *dc,
-    const struct tg_t214_dc_scanout *scanout, bool immediate)
+static enum tg_t214_dc_result queue_surface(struct tg_t214_dc *dc,
+    const struct tg_t214_dc_scanout *scanout, bool immediate, bool restore)
 {
     struct tg_t214_dc_layout layout;
     if (!dc || !dc->owned || !scanout || !tg_t214_dc_get_layout(scanout->rotation, &layout) ||
@@ -200,15 +248,22 @@ enum tg_t214_dc_result tg_t214_dc_queue_surface(struct tg_t214_dc *dc,
         scanout->address > (UINT64_C(1) << 32) - T214_GPU_POST_FB_SIZE)
         return TG_T214_DC_INVALID;
     const struct tg_t214_dc_io *io = &dc->io;
-    if (activation_pending(io))
+    if (!restore && activation_pending(io))
         return TG_T214_DC_BUSY;
+    struct tg_t214_dc_scanout active = {0};
+    if (!restore && !tg_t214_dc_latched_surface(dc, &active))
+        return TG_T214_DC_MODE_MISMATCH;
     uint32_t options = read_reg(io, T214_DC_WIN_A_OPTIONS);
-    const bool same_layout = (options & T214_DC_WIN_ROTATION_MASK) == layout.options &&
+    /* Assembly and active can differ even without ACT_REQ (for example after
+     * an interrupted writer). Never classify a changed armed fetch as an
+     * address-only HBlank update just because the old active bank matches. */
+    const bool same_layout = !restore && active.rotation == scanout->rotation &&
+        (options & T214_DC_WIN_TRANSFORM_BITS) == layout.options &&
         (read_reg(io, T214_DC_WIN_A_STRIDE) & 0xffffu) == layout.pitch &&
         read_reg(io, T214_DC_WIN_A_H_OFFSET) == layout.h_offset &&
         read_reg(io, T214_DC_WIN_A_V_OFFSET) == layout.v_offset;
     const bool hcounter = immediate && same_layout &&
-        scanout->visible == ((options & T214_DC_WIN_ENABLE) != 0);
+        scanout->visible == active.visible;
     const uint32_t act = read_reg(io, T214_DC_REG_ACT_CONTROL);
     const uint32_t next = (act & ~T214_DC_WIN_A_HCOUNTER) | (hcounter ? T214_DC_WIN_A_HCOUNTER : 0);
     uint32_t group = T214_DC_WIN_A_ACT_REQ;
@@ -217,7 +272,7 @@ enum tg_t214_dc_result tg_t214_dc_queue_surface(struct tg_t214_dc *dc,
         group |= T214_DC_GENERAL_ACT_REQ;
     }
     write_reg(io, T214_DC_WIN_A_OPTIONS,
-        (options & ~(T214_DC_WIN_ENABLE | T214_DC_WIN_ROTATION_MASK)) |
+        (options & ~(T214_DC_WIN_ENABLE | T214_DC_WIN_TRANSFORM_BITS)) |
         layout.options | (scanout->visible ? T214_DC_WIN_ENABLE : 0));
     if (!same_layout) {
         write_reg(io, T214_DC_WIN_A_STRIDE,
@@ -230,25 +285,37 @@ enum tg_t214_dc_result tg_t214_dc_queue_surface(struct tg_t214_dc *dc,
     return TG_T214_DC_OK;
 }
 
+enum tg_t214_dc_result tg_t214_dc_queue_surface(struct tg_t214_dc *dc,
+    const struct tg_t214_dc_scanout *scanout, bool immediate)
+{
+    return queue_surface(dc, scanout, immediate, false);
+}
+
+enum tg_t214_dc_result tg_t214_dc_restore_surface(struct tg_t214_dc *dc,
+    const struct tg_t214_dc_scanout *scanout)
+{
+    return queue_surface(dc, scanout, false, true);
+}
+
 enum tg_t214_dc_result tg_t214_dc_queue_flip(struct tg_t214_dc *dc, uint64_t address)
 {
     if (!dc || !dc->owned) return TG_T214_DC_INVALID;
-    const struct tg_t214_dc_scanout scanout = {address, TG_T214_DC_IDENTITY,
-        (read_reg(&dc->io, T214_DC_WIN_A_OPTIONS) & T214_DC_WIN_ENABLE) != 0};
+    const struct tg_t214_dc_scanout scanout = {address,
+        (read_reg(&dc->io, T214_DC_WIN_A_OPTIONS) & T214_DC_WIN_ENABLE) != 0, TG_T214_DC_IDENTITY};
     return tg_t214_dc_queue_surface(dc, &scanout, false);
 }
 
 enum tg_t214_dc_result tg_t214_dc_queue_scanout(struct tg_t214_dc *dc,
     uint64_t address, bool visible)
 {
-    const struct tg_t214_dc_scanout scanout = {address, TG_T214_DC_IDENTITY, visible};
+    const struct tg_t214_dc_scanout scanout = {address, visible, TG_T214_DC_IDENTITY};
     return tg_t214_dc_queue_surface(dc, &scanout, false);
 }
 
 enum tg_t214_dc_result tg_t214_dc_queue_immediate(struct tg_t214_dc *dc,
     uint64_t address,bool visible)
 {
-    const struct tg_t214_dc_scanout scanout = {address, TG_T214_DC_IDENTITY, visible};
+    const struct tg_t214_dc_scanout scanout = {address, visible, TG_T214_DC_IDENTITY};
     return tg_t214_dc_queue_surface(dc, &scanout, true);
 }
 
@@ -275,4 +342,11 @@ enum tg_t214_dc_result tg_t214_dc_release(struct tg_t214_dc *dc)
     tg_t214_dc_set_vblank(dc, false);
     dc->owned = false;
     return TG_T214_DC_OK;
+}
+
+/* Switchroot tegra_dc_get_v_count reads DISPLAY_DBG_TIMING directly. This
+ * live timing register requires neither a window selector nor a bank switch. */
+uint32_t tg_t214_dc_raster_word(const struct tg_t214_dc *dc)
+{
+    return dc && dc->owned ? read_reg(&dc->io,T214_DC_DISPLAY_DBG_TIMING) : UINT32_MAX;
 }

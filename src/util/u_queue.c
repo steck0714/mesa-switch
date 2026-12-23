@@ -361,6 +361,8 @@ util_queue_create_thread(struct util_queue *queue, unsigned index)
 {
    struct thread_input *input =
       (struct thread_input *) malloc(sizeof(struct thread_input));
+   if (!input)
+      return false;
    input->queue = queue;
    input->thread_index = index;
 
@@ -552,11 +554,22 @@ util_queue_kill_threads_locked(struct util_queue *queue,
    }
 }
 
+struct util_queue_finish_data {
+   util_barrier barrier;
+   struct util_queue_fence done;
+   unsigned remaining;
+};
+
 static void
 util_queue_finish_execute(void *data, void *gdata, int num_thread)
 {
-   util_barrier *barrier = data;
-   util_barrier_wait(barrier);
+   struct util_queue_finish_data *finish = data;
+   util_barrier_wait(&finish->barrier);
+   /* The last participant proves that all workers have left the barrier,
+    * including any emulated condition-variable waiters. No heap allocation
+    * is needed to finish a queue under memory pressure. */
+   if (p_atomic_dec_zero(&finish->remaining))
+      util_queue_fence_signal(&finish->done);
 }
 
 void
@@ -580,14 +593,14 @@ util_queue_destroy(struct util_queue *queue)
    free(queue->threads);
 }
 
-static void
+static bool
 util_queue_add_job_locked(struct util_queue *queue,
                           void *job,
                           struct util_queue_fence *fence,
                           util_queue_execute_func execute,
                           util_queue_execute_func cleanup,
                           const size_t job_size,
-                          bool locked)
+                          bool locked, bool wait_for_space)
 {
    struct util_queue_job *ptr;
 
@@ -599,11 +612,8 @@ util_queue_add_job_locked(struct util_queue *queue,
       /* well no good option here, but any leaks will be
        * short-lived as things are shutting down..
        */
-      return;
+      return false;
    }
-
-   if (fence)
-      util_queue_fence_reset(fence);
 
    assert(queue->num_queued >= 0 && queue->num_queued <= queue->max_jobs);
 
@@ -625,33 +635,39 @@ util_queue_add_job_locked(struct util_queue *queue,
          struct util_queue_job *jobs =
             (struct util_queue_job*)calloc(new_max_jobs,
                                            sizeof(struct util_queue_job));
-         assert(jobs);
+         if (jobs) {
+            /* Copy all queued jobs into the new list. */
+            unsigned num_jobs = 0;
+            unsigned i = queue->read_idx;
 
-         /* Copy all queued jobs into the new list. */
-         unsigned num_jobs = 0;
-         unsigned i = queue->read_idx;
+            do {
+               jobs[num_jobs++] = queue->jobs[i];
+               i = (i + 1) % queue->max_jobs;
+            } while (i != queue->write_idx);
 
-         do {
-            jobs[num_jobs++] = queue->jobs[i];
-            i = (i + 1) % queue->max_jobs;
-         } while (i != queue->write_idx);
+            assert(num_jobs == queue->num_queued);
 
-         assert(num_jobs == queue->num_queued);
-
-         free(queue->jobs);
-         queue->jobs = jobs;
-         queue->read_idx = 0;
-         queue->write_idx = num_jobs;
-         queue->max_jobs = new_max_jobs;
-      } else {
-         /* Wait until there is a free slot. */
-         while (queue->num_queued == queue->max_jobs) {
-            util_perfetto_thread_flush();
-            cnd_wait(&queue->has_space_cond, &queue->lock);
+            free(queue->jobs);
+            queue->jobs = jobs;
+            queue->read_idx = 0;
+            queue->write_idx = num_jobs;
+            queue->max_jobs = new_max_jobs;
          }
+      }
+      while (queue->num_queued == queue->max_jobs) {
+         if (!wait_for_space) {
+            if (!locked)
+               mtx_unlock(&queue->lock);
+            return false;
+         }
+         /* Allocation failure must not discard required work. */
+         util_perfetto_thread_flush();
+         cnd_wait(&queue->has_space_cond, &queue->lock);
       }
    }
 
+   if (fence)
+      util_queue_fence_reset(fence);
    ptr = &queue->jobs[queue->write_idx];
    assert(ptr->job == NULL);
    ptr->job = job;
@@ -668,6 +684,7 @@ util_queue_add_job_locked(struct util_queue *queue,
    cnd_signal(&queue->has_queued_cond);
    if (!locked)
       mtx_unlock(&queue->lock);
+   return true;
 }
 
 void
@@ -679,7 +696,17 @@ util_queue_add_job(struct util_queue *queue,
                    const size_t job_size)
 {
    util_queue_add_job_locked(queue, job, fence, execute, cleanup, job_size,
-                             false);
+                             false, true);
+}
+
+bool
+util_queue_try_add_job(struct util_queue *queue,
+                       void *job, struct util_queue_fence *fence,
+                       util_queue_execute_func execute,
+                       util_queue_execute_func cleanup, const size_t job_size)
+{
+   return util_queue_add_job_locked(queue, job, fence, execute, cleanup,
+                                    job_size, false, false);
 }
 
 /**
@@ -727,8 +754,7 @@ util_queue_drop_job(struct util_queue *queue, struct util_queue_fence *fence)
 void
 util_queue_finish(struct util_queue *queue)
 {
-   util_barrier barrier;
-   struct util_queue_fence *fences;
+   struct util_queue_finish_data finish;
 
    simple_mtx_lock(&queue->finish_lock);
 
@@ -753,29 +779,26 @@ util_queue_finish(struct util_queue *queue)
     */
    queue->create_threads_on_demand = false;
 
-   fences = malloc(queue->num_threads * sizeof(*fences));
-   unsigned num_fences = queue->num_threads;
-   util_barrier_init(&barrier, queue->num_threads);
+   finish.remaining = queue->num_threads;
+   util_queue_fence_init(&finish.done);
+   util_queue_fence_reset(&finish.done);
+   util_barrier_init(&finish.barrier, queue->num_threads);
 
    for (unsigned i = 0; i < queue->num_threads; ++i) {
-      util_queue_fence_init(&fences[i]);
-      util_queue_add_job_locked(queue, &barrier, &fences[i],
-                                util_queue_finish_execute, NULL, 0, true);
+      util_queue_add_job_locked(queue, &finish, NULL,
+                                util_queue_finish_execute, NULL, 0, true, true);
    }
    queue->create_threads_on_demand = true;
    mtx_unlock(&queue->lock);
 
-   for (unsigned i = 0; i < num_fences; ++i) {
-      util_queue_fence_wait(&fences[i]);
-      util_queue_fence_destroy(&fences[i]);
-   }
-   simple_mtx_unlock(&queue->finish_lock);
+   util_queue_fence_wait(&finish.done);
+   util_queue_fence_destroy(&finish.done);
 
    /* Every worker has left the barrier, including the emulated barrier's
     * condition waiters that must reacquire its mutex before returning.
     */
-   util_barrier_destroy(&barrier);
-   free(fences);
+   util_barrier_destroy(&finish.barrier);
+   simple_mtx_unlock(&queue->finish_lock);
 }
 
 int64_t

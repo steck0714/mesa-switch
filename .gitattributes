@@ -6,3 +6,4 @@
 *.ico binary
 *.cl gitlab-language=c
 docs/relnotes/new_features.txt merge=union
+tegra-x1-wddm/docs/windows-native-graphics/sd0515-boot100692-black-screen-20261124.native-original.bin binary

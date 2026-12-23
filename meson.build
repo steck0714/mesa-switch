@@ -900,6 +900,10 @@ if with_gallium_mediafoundation_test
   endif
 endif
 
+with_tgd3d = get_option('tgd3d') \
+  .require(host_machine.system() == 'windows', error_message : 'tgd3d is a Windows user-mode driver.') \
+  .allowed()
+
 with_gallium_st_d3d10umd =  get_option('gallium-d3d10umd')
 d3d10_backend = get_option('gallium-d3d10-backend')
 if with_gallium_st_d3d10umd

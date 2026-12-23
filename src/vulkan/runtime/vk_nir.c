@@ -242,16 +242,16 @@ vk_nir_lower_input_attachment_loads(nir_shader *shader)
                                        nir_metadata_control_flow, NULL);
 }
 
-nir_shader *
-vk_spirv_to_nir(struct vk_device *device,
-                const uint32_t *spirv_data, size_t spirv_size_B,
-                mesa_shader_stage stage, const char *entrypoint_name,
-                const VkSpecializationInfo *spec_info,
-                const struct spirv_to_nir_options *spirv_options,
-                const struct nir_shader_compiler_options *nir_options,
-                bool internal,
-                void *mem_ctx)
+VkResult
+vk_spirv_to_nir_with_result(struct vk_device *device,
+                           const uint32_t *spirv_data, size_t spirv_size_B,
+                           mesa_shader_stage stage, const char *entrypoint_name,
+                           const VkSpecializationInfo *spec_info,
+                           const struct spirv_to_nir_options *spirv_options,
+                           const struct nir_shader_compiler_options *nir_options,
+                           bool internal, void *mem_ctx, nir_shader **nir_out)
 {
+   *nir_out = NULL;
    assert(spirv_size_B >= 4 && spirv_size_B % 4 == 0);
    assert(spirv_data[0] == SPIR_V_MAGIC_NUMBER);
 
@@ -278,6 +278,8 @@ vk_spirv_to_nir(struct vk_device *device,
 
    struct nir_spirv_specialization *spec =
       vk_spec_info_to_nir_spirv(spec_info);
+   if (spec_info && spec_info->mapEntryCount && !spec)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    nir_shader *nir = spirv_to_nir(spirv_data, spirv_size_B / 4,
                                   spec, stage, entrypoint_name,
@@ -285,7 +287,7 @@ vk_spirv_to_nir(struct vk_device *device,
    vtn_free_specialization(spec);
 
    if (nir == NULL)
-      return NULL;
+      return VK_ERROR_UNKNOWN;
 
    assert(nir->info.stage == stage);
    nir_validate_shader(nir, "after spirv_to_nir");
@@ -346,5 +348,22 @@ vk_spirv_to_nir(struct vk_device *device,
 
    NIR_PASS(_, nir, nir_propagate_invariant, false);
 
+   *nir_out = nir;
+   return VK_SUCCESS;
+}
+
+nir_shader *
+vk_spirv_to_nir(struct vk_device *device,
+                const uint32_t *spirv_data, size_t spirv_size_B,
+                mesa_shader_stage stage, const char *entrypoint_name,
+                const VkSpecializationInfo *spec_info,
+                const struct spirv_to_nir_options *spirv_options,
+                const struct nir_shader_compiler_options *nir_options,
+                bool internal, void *mem_ctx)
+{
+   nir_shader *nir = NULL;
+   vk_spirv_to_nir_with_result(device, spirv_data, spirv_size_B, stage,
+                              entrypoint_name, spec_info, spirv_options,
+                              nir_options, internal, mem_ctx, &nir);
    return nir;
 }

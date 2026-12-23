@@ -3,6 +3,14 @@
 Native Windows ARM64 backend components for the GM20B in Switch Lite (HDH-001,
 T214). See the [hardware status](STATUS.md) for the latest physical results. This document retains the earlier driver contracts and bring-up history.
 
+## NVK builds and hardware qualification on Switch Windows
+
+For changes to shared NVK code, build ARM64, ARM64EC and x86 from the same source revision and qualify all three on the Switch. For architecture-specific changes, build, test and update only the affected implementation. Promote each implementation after its hardware qualification and the applicable baseline checks pass.
+
+Test native ARM64 with an ARM64 client. For ARM64EC, run both a pure x64 client and an ARM64EC client. Both use the same ARM64EC implementation through the existing `tg_nvk_x64.dll` forwarding slot. The release has three NVK implementations. For x86, use the qualified application-private ICD route and record system-wide WOW64 registration separately. For each client, record the actual loaded DLL path and full SHA-256, verify hardware-drawn output, and check normal process exit.
+
+[Selected NVK baselines and hardware receipts](SWITCH_GRAPHICS_HANDOFF.md#nvk-各架构选定基线)
+
 The default build produces a kernel static library. `--probe` also builds a
 System-class KMDF test driver and its SwitchFan PMIC bridge. These are **not**
 a display miniport or Vulkan ICD. They keep the working POST display driver.
@@ -15,7 +23,7 @@ callbacks. `GR_FIRMWARE` is a local directory containing NVIDIA's external
 are supplied by the operator, not stored in this repository. `ACR_FIRMWARE`
 contains the external NVIDIA 32.7.6 `nv_acr_ucode_prod.bin`, `pmu_bl.bin`,
 `gpmu_ucode_image.bin`, `gpmu_ucode_desc.bin`, `pmu_sig.bin` and `fecs_sig.bin`.
-Both sets are required for the secure T214 probe. Run this from the Mesa root.
+The alternate HS ACR from Switchroot Noble’s installed `nvidia-l4t-firmware` 32.3.1-20191209225816 package is `/lib/firmware/gm20b/acr_ucode.bin` (SHA-256 `f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841`). Stage these original bytes under the Windows name `nv_acr_ucode_prod.bin` alongside the same companion files. Both sets are required for the secure T214 probe. Run this from the Mesa root.
 
 ```sh
 python3 tegra-x1-wddm/tools/build.py \
@@ -1039,6 +1047,15 @@ fences/markers and OS identity are preserved. Failed join/reset/free/thread
 creation retain ownership and closed admission for retry. The adapter's
 platform wrapper loads firmware and preflights only in the restart phase.
 
+Any non-success `ResetFromTimeout` return is fatal (`0x116`), and several of its
+steps return the same `STATUS_DEVICE_BUSY`. Each failure path records which
+step failed and the unchanged status: in the resident `DiagResetSite`/
+`DiagResetStatus` words (TGDB v4 trailer, offsets 336/340), and in the
+reset_adapter return event (Event 8 `ResetSiteValid`, `Result` = step), which
+a failed `DockStop` now also emits. This is diagnostic only; statuses, waits
+and order are unchanged. See
+[RESET_FAILURE_ATTRIBUTION_20261220.md](RESET_FAILURE_ATTRIBUTION_20261220.md).
+
 Controlled native tests cover phase ordering, retained backing, invalid roots,
 lost epochs and failures. These global callbacks do not implement per-engine
 reset/resubmission and do not advertise that capability. Remaining paging/IRQ,
@@ -1239,6 +1256,13 @@ The legacy diagnostic uses 512 KiB arena + 2 MiB GR work. The packed backend
 adds private commands, roots, immutable template, one 976 KiB context and
 five USER data pages; it frees all backing after verified isolation. Live WDDM residency and its
 memory-pressure behavior remain unverified.
+A host-verified branch candidate (2026-12-21) derives the ordinary working set
+from RAM, grows the page-table pool with it, holds new charges at
+512 MiB minus scanout while `\KernelObjects\LowMemoryCondition` is signaled
+and falls back to the 512 MiB/128-table start otherwise. The 48-byte adapter
+reply keeps 512 MiB; a 240-byte reply adds the rule and the adapter-wide charge.
+It is not owner-accepted or hardware-tested:
+[memory admission](MEMORY_ADMISSION_20261221.md).
 
 The latest build runs `test-gr-context` with model MMIO/GPU-write substitutes
 and, when provided, the real external NETB file. It checks owned mapping bounds,

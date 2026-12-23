@@ -17,6 +17,7 @@
 #include "util/bitpack_helpers.h"
 #include "util/compiler.h"
 #include "vk_format.h"
+#include "vk_internal_exts.h"
 #include "vk_render_pass.h"
 #include "vk_standard_sample_locations.h"
 
@@ -1229,6 +1230,49 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    render->layer_count = pRenderingInfo->layerCount;
    render->samples = 0;
 
+#ifdef _WIN32
+   const struct nvk_tir_rendering_info *tir =
+      vk_find_struct_const(pRenderingInfo->pNext, NVK_TIR_RENDERING_INFO_MESA);
+   if (tir) {
+      const bool color = pRenderingInfo->colorAttachmentCount != 0;
+      const bool samples_valid = tir->rasterSamples == VK_SAMPLE_COUNT_16_BIT ||
+         (color && (tir->rasterSamples == VK_SAMPLE_COUNT_1_BIT ||
+                    tir->rasterSamples == VK_SAMPLE_COUNT_4_BIT ||
+                    tir->rasterSamples == VK_SAMPLE_COUNT_8_BIT));
+      if (pdev->info.chipset != 0x12e || pdev->info.cls_eng3d != MAXWELL_B ||
+          !samples_valid || pRenderingInfo->colorAttachmentCount > NVK_MAX_RTS ||
+          pRenderingInfo->pDepthAttachment || pRenderingInfo->pStencilAttachment || render->flags) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      bool has_color = false;
+      uint32_t storage_samples = 0;
+      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+         const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[i];
+         if (att->imageView == VK_NULL_HANDLE)
+            continue;
+         VK_FROM_HANDLE(nvk_image_view, view, att->imageView);
+         const uint32_t samples = view->vk.image->samples;
+         const bool valid_storage = tir->rasterSamples == 1 ?
+            (samples == 2 || samples == 4 || samples == 8) : samples == 1;
+         if (!valid_storage || (storage_samples && storage_samples != samples) ||
+             att->resolveMode != VK_RESOLVE_MODE_NONE || att->resolveImageView != VK_NULL_HANDLE) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         storage_samples = samples;
+         has_color = true;
+      }
+      if (color && !has_color) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      render->tir_samples = tir->rasterSamples;
+      struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+   }
+#endif
+
    const uint32_t layer_count =
       render->view_mask ? util_last_bit(render->view_mask) :
                           render->layer_count;
@@ -1848,6 +1892,17 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    struct nvk_rendering_state *render = &cmd->state.gfx.render;
 
+   if (render->tir_samples) {
+      if (render->color_att_count) {
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
+         if (render->tir_samples == 1)
+            P_IMMD(p, NV9097, SET_ANTI_ALIAS_ENABLE, V_TRUE);
+         else
+            P_IMMD(p, NVB197, SET_TIR, MODE_DISABLED);
+      }
+      render->tir_samples = 0;
+      BITSET_SET(cmd->vk.dynamic_graphics_state.dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+   }
    struct nvk_image *zcull_image = nvk_get_zcull_image(render);
    if (render->zcull_enabled && zcull_image && zcull_image->zcull.addr != 0 &&
        !(render->flags & VK_RENDERING_SUSPENDING_BIT) &&
@@ -3789,6 +3844,38 @@ nvk_flush_ms_state(struct nvk_cmd_buffer *cmd)
       &cmd->vk.dynamic_graphics_state;
 
    if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
+      if (render->tir_samples == 1 && render->color_att_count) {
+         /* Keep the MS storage layout, but rasterize at the pixel center.
+          * This is the same AA enable used by Nouveau's non-MS rasterizer,
+          * not RASTER=1X1 (the historical invalid0xfb8 programming). */
+         assert(render->samples > 1 && dyn->ms.rasterization_samples == render->samples);
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+         P_IMMD(p, NVB197, SET_TIR, MODE_DISABLED);
+         P_IMMD(p, NV9097, SET_ANTI_ALIAS_ENABLE, V_FALSE);
+      } else if (render->tir_samples && render->color_att_count) {
+         /* Storage stays 1x; coverage and shader input use the forced pattern.
+          * Enable TIR before programming a nonzero raster sample mode. Never
+          * emit RASTER=1X1 on disable: the early Lite clear experiment rejected
+          * that value. SET_TIR alone ends the mixed-sample mode. */
+         assert(render->samples == 1 && dyn->ms.rasterization_samples == 1);
+         const uint32_t mode = render->tir_samples == 4 ?
+            NVB197_SET_ANTI_ALIAS_RASTER_SAMPLES_MODE_2X2 :
+            render->tir_samples == 8 ? NVB197_SET_ANTI_ALIAS_RASTER_SAMPLES_MODE_4X2_D3D :
+                                       NVB197_SET_ANTI_ALIAS_RASTER_SAMPLES_MODE_4X4;
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
+         /* Windows does not compile the Horizon context defaults above.
+          * Establish the coverage-reduction controls for this private pass. */
+         P_IMMD(p, NVB197, SET_TIR_CONTROL, {
+            .z_pass_pixel_count_use_raster_samples = Z_PASS_PIXEL_COUNT_USE_RASTER_SAMPLES_ENABLE,
+            .alpha_to_coverage_use_raster_samples = ALPHA_TO_COVERAGE_USE_RASTER_SAMPLES_ENABLE,
+            .reduce_coverage = REDUCE_COVERAGE_ENABLE,
+         });
+         P_IMMD(p, NVB197, SET_TIR, MODE_RASTER_N_TARGET_M);
+         P_IMMD(p, NVB197, SET_ANTI_ALIAS_RASTER, mode);
+         P_IMMD(p, NVB197, SET_TIR_MODULATION, COMPONENT_SELECT_NO_MODULATION);
+         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_ANTI_ALIAS));
+         P_INLINE_DATA(p, nvk_mme_anti_alias_samples(render->tir_samples));
+      }
       /* When we don't have any attachments, we can't know the sample count
        * from the render pass so we need to emit SET_ANTI_ALIAS here.  See the
        * comment in nvk_BeginRendering() for more details.
@@ -3799,7 +3886,16 @@ nvk_flush_ms_state(struct nvk_cmd_buffer *cmd)
           * the hardware so always use at least one sample.
           */
          const uint32_t samples = MAX2(1, dyn->ms.rasterization_samples);
-         nvk_cmd_set_sample_layout(cmd, nil_choose_sample_layout(samples));
+         if (render->tir_samples) {
+            /* No storage sample layout exists for an attachmentless draw.
+             * D3D selects pixel-frequency shading for this mode. */
+            struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
+            P_IMMD(p, NV9097, SET_ANTI_ALIAS, SAMPLES_MODE_4X4);
+            P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_ANTI_ALIAS));
+            P_INLINE_DATA(p, nvk_mme_anti_alias_samples(16));
+         } else {
+            nvk_cmd_set_sample_layout(cmd, nil_choose_sample_layout(samples));
+         }
       } else {
          /* Multisample information MAY be missing (rasterizationSamples == 0)
           * if rasterizer discard is enabled.
@@ -3822,20 +3918,25 @@ nvk_flush_ms_state(struct nvk_cmd_buffer *cmd)
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE)) {
       const struct vk_sample_locations_state *sl;
-      if (dyn->ms.sample_locations_enable) {
+      if (render->tir_samples) {
+         sl = vk_standard_sample_locations_state(render->tir_samples);
+      } else if (dyn->ms.sample_locations_enable) {
          sl = dyn->ms.sample_locations;
       } else {
          const uint32_t samples = MAX2(1, dyn->ms.rasterization_samples);
          sl = vk_standard_sample_locations_state(samples);
       }
 
-      struct nak_sample_location push_sl[NVK_MAX_SAMPLES];
+      struct nak_sample_location push_sl[16] = {0};
       for (uint32_t i = 0; i < sl->per_pixel; i++)
          push_sl[i] = vk_to_nak_sample_location(sl->locations[i]);
 
       nvk_descriptor_state_set_root_array(cmd, &cmd->state.gfx.descriptors,
                                           draw.sample_locations,
                                           0, NVK_MAX_SAMPLES, push_sl);
+      if (render->tir_samples)
+         nvk_descriptor_state_set_root_array(cmd, &cmd->state.gfx.descriptors,
+                                             tir_high_locations, 0, 8, &push_sl[8]);
 
       if (nvk_cmd_buffer_3d_cls(cmd) >= MAXWELL_B) {
          struct nak_sample_location loc[16];
@@ -3866,13 +3967,22 @@ nvk_flush_ms_state(struct nvk_cmd_buffer *cmd)
       }
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_MASK)) {
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
+      uint32_t mask = dyn->ms.sample_mask & 0xffff;
+      if (render->tir_samples > 1) {
+         /* D3D's mask refers to output samples, not the forced pattern.
+          * For a single-sample RTV only bit0 gates shader invocation; when
+          * enabled, every raster sample participates in input coverage and
+          * centroid selection. UAV-only rasterization ignores this mask. */
+         mask = !render->color_att_count || (mask & 1) ? 0xffff : 0;
+      }
       P_MTHD(p, NV9097, SET_SAMPLE_MASK_X0_Y0);
-      P_NV9097_SET_SAMPLE_MASK_X0_Y0(p, dyn->ms.sample_mask & 0xffff);
-      P_NV9097_SET_SAMPLE_MASK_X1_Y0(p, dyn->ms.sample_mask & 0xffff);
-      P_NV9097_SET_SAMPLE_MASK_X0_Y1(p, dyn->ms.sample_mask & 0xffff);
-      P_NV9097_SET_SAMPLE_MASK_X1_Y1(p, dyn->ms.sample_mask & 0xffff);
+      P_NV9097_SET_SAMPLE_MASK_X0_Y0(p, mask);
+      P_NV9097_SET_SAMPLE_MASK_X1_Y0(p, mask);
+      P_NV9097_SET_SAMPLE_MASK_X0_Y1(p, mask);
+      P_NV9097_SET_SAMPLE_MASK_X1_Y1(p, mask);
    }
 }
 
@@ -5320,7 +5430,7 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
       nvk_cmd_buffer_switch_mme_consumer(cmd);
 #endif
       const uint32_t max_draws_per_push =
-         MAX2(((NV_PUSH_MAX_COUNT - 3) * 4) / stride, 1);
+         MAX2(((NV_PUSH_MAX_COUNT - 4) * 4) / stride, 1);
 
       uint64_t draw_addr = pInfo->addressRange.address;
       uint32_t draw_count = pInfo->drawCount;
@@ -5337,7 +5447,10 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
             ignored = 0;
          }
 
-         struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+#ifdef _WIN32
+         nvk_push_legacy_host_wfi(p, SUBC_NV9097);
+#endif
          P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDIRECT));
          P_INLINE_DATA(p, count);
          P_INLINE_DATA(p, ignored);
@@ -5432,7 +5545,7 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
          nvk_cmd_buffer_switch_mme_consumer(cmd);
 #endif
       const uint32_t max_draws_per_push =
-         MAX2(((NV_PUSH_MAX_COUNT - 3) * 4) / stride, 1);
+         MAX2(((NV_PUSH_MAX_COUNT - 4) * 4) / stride, 1);
 
       uint64_t draw_addr = pInfo->addressRange.address;
       uint32_t draw_count = pInfo->drawCount;
@@ -5449,7 +5562,10 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
             ignored = 0;
          }
 
-         struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+#ifdef _WIN32
+         nvk_push_legacy_host_wfi(p, SUBC_NV9097);
+#endif
          P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED_INDIRECT));
          P_INLINE_DATA(p, count);
          P_INLINE_DATA(p, ignored);
@@ -5687,10 +5803,13 @@ nvk_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
 #ifdef HAVE_SWITCH_PLATFORM
       nvk_cmd_buffer_switch_mme_consumer(cmd);
 #endif
-      struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 9);
       P_IMMD(p, NV9097, SET_DRAW_AUTO_START, counterOffset);
       P_IMMD(p, NV9097, SET_DRAW_AUTO_STRIDE, vertexStride);
 
+#ifdef _WIN32
+      nvk_push_legacy_host_wfi(p, SUBC_NV9097);
+#endif
       P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_XFB_DRAW_INDIRECT));
       P_INLINE_DATA(p, instanceCount);
       P_INLINE_DATA(p, firstInstance);
@@ -5968,13 +6087,18 @@ nvk_CmdBindTransformFeedbackBuffers2EXT(VkCommandBuffer commandBuffer,
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
 
       P_MTHD(p, NV9097, SET_STREAM_OUT_BUFFER_ENABLE(idx));
-      P_NV9097_SET_STREAM_OUT_BUFFER_ENABLE(p, idx, V_TRUE);
-      P_NV9097_SET_STREAM_OUT_BUFFER_ADDRESS_A(p, idx, addr_range.address >> 32);
-      P_NV9097_SET_STREAM_OUT_BUFFER_ADDRESS_B(p, idx, addr_range.address);
-      P_NV9097_SET_STREAM_OUT_BUFFER_SIZE(p, idx, (uint32_t)addr_range.size);
+      if (addr_range.address == 0 || addr_range.size == 0) {
+         P_NV9097_SET_STREAM_OUT_BUFFER_ENABLE(p, idx, V_FALSE);
+         P_NV9097_SET_STREAM_OUT_BUFFER_ADDRESS_A(p, idx, 0);
+         P_NV9097_SET_STREAM_OUT_BUFFER_ADDRESS_B(p, idx, 0);
+         P_NV9097_SET_STREAM_OUT_BUFFER_SIZE(p, idx, 0);
+      } else {
+         P_NV9097_SET_STREAM_OUT_BUFFER_ENABLE(p, idx, V_TRUE);
+         P_NV9097_SET_STREAM_OUT_BUFFER_ADDRESS_A(p, idx, addr_range.address >> 32);
+         P_NV9097_SET_STREAM_OUT_BUFFER_ADDRESS_B(p, idx, addr_range.address);
+         P_NV9097_SET_STREAM_OUT_BUFFER_SIZE(p, idx, (uint32_t)addr_range.size);
+      }
    }
-
-   // TODO: do we need to SET_STREAM_OUT_BUFFER_ENABLE V_FALSE ?
 }
 
 void
@@ -6037,7 +6161,10 @@ nvk_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer,
 #ifdef HAVE_SWITCH_PLATFORM
          nvk_cmd_buffer_switch_mme_consumer(cmd);
 #endif
-         struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
+#ifdef _WIN32
+         nvk_push_legacy_host_wfi(p, SUBC_NV9097);
+#endif
          P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_XFB_COUNTER_LOAD));
          P_INLINE_DATA(p, cr_idx);
          nv_push_update_count(p, 1);

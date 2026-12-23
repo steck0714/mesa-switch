@@ -46,6 +46,16 @@ the producer, and re-export. The latter requires a registered ICD and an
 active native-submit KMD. These live probes are not default build tests.
 [Win32 memory contract and physical evidence](../../../../../tegra-x1-wddm/docs/VULKAN_WIN32_MEMORY.md)
 
+`test-kmt-displayable.exe` checks the submitting-device reference and
+`WrittenPrimaries` transport for runtime-owned backing. A source kernel
+resource is exported and opened on the submitting device; foreign allocation
+handles are never substituted. The helper does not allocate replacement pixel
+storage, and cleanup does not debit the original owner's memory counter.
+Failed cleanup retains its handles for retry. Paging removal is not completion.
+These helpers are not yet connected to UMD write tracking or ordinary NVK queue
+submission. Modern tgd3d admission remains withheld until that integration is
+complete. [Contract audit and CPU controls](../../../../../tegra-x1-wddm/docs/DISPLAYABLE_RESOURCE_CONTRACT_20261116.md)
+
 Shared CPU-visible allocations use page-rounded byte counts and
 `PAGE_READWRITE | SEC_COMMIT | SEC_WRITECOMBINE`, without large-page flags.
 Failed `CreateFileMappingW` calls retain their Win32 error in the SDK's
@@ -57,6 +67,32 @@ injects thirteen section errors, verifies budget rollback, checks the exact
 committing a 512 MiB Windows allocation. Successful small section requests
 still use the real Windows API and verify write-combined mapping.
 [Allocation and budget audit](../../../../../tegra-x1-wddm/docs/PORTING.md#host-allocation-and-budget-audit)
+
+`test-kmt-memory.exe` checks the per-group `D3DKMTQueryVideoMemoryInfo`
+bridge and the heap-budget rules with controlled substitutes.
+`nvk-windows-memory-check.exe <LUID> [MiB]` is a live probe: it prints both
+VidMm segment groups unmerged and reports which one is charged for a resident
+allocation. `NVK_WINDOWS_BUDGET_GROUP=local|non-local` selects that measured
+group for `VK_EXT_memory_budget`; unset, the heap keeps its estimates.
+[Budget mapping](../../../../../tegra-x1-wddm/docs/PORTING.md#radv-windows-reference)
+
+`test-exec-transport.exe` checks the inline (`TG_GPU_SUBMIT_ABI = 1`) and
+indirect (`TG_GPU_SUBMIT_ABI_INDIRECT = 2`) submission transport model used
+for pre-Turing `DrawIndirect`, `DrawIndexedIndirect`, transform-feedback
+`DrawAuto` / counter loads, and `DispatchIndirect`. `build_icd.py --arch
+{arm64,arm64ec,x64,x86}` validates the Windows SDK KMT ABI and undecorated ICD
+v7 exports across native ARM64, ARM64EC, x64, and 32-bit WOW64 x86 targets
+(full `libvulkan_nouveau.dll` linking requires the matching Rust `rust-std`
+target for NAK and LLVM-MinGW sysroot).
+[DXVK game path and indirect transport](../../../../../tegra-x1-wddm/docs/DXVK_GAMES.md)
+
+On runtime-owned tgd3d contexts, transport version 2 sends the same indirect
+payload through `submit_payload`. tgd3d forwards those bytes unchanged as
+`pPrivateDriverData`, with `CommandLength = command_bytes`. Version 1 rejected
+these packets and removed the device. NVK and tgd3d must come from the same
+build. The host chain test covers NVK, tgd3d and the KMD capture; the runtime
+path is not yet tested on hardware.
+[Runtime indirect submission](../../../../../tegra-x1-wddm/docs/RUNTIME_INDIRECT_SUBMIT_20261221.md)
 
 Native offscreen Vulkan and D3D11 runtime rendering at feature level 10_0
 have physical passes on Switch Lite. Win32 Vulkan presentation, D3D runtime

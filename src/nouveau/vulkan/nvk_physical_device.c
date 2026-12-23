@@ -29,6 +29,7 @@
 #include "util/os_misc.h"
 
 #include "vk_android.h"
+#include "vk_internal_exts.h"
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
 #include "vk_drm_syncobj.h"
@@ -144,7 +145,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_compute_shader_derivatives = info->cls_eng3d >= TURING_A,
       .KHR_cooperative_matrix = info->cls_eng3d >= TURING_A,
       .KHR_copy_commands2 = true,
-      .KHR_copy_memory_indirect = true,
+      .KHR_copy_memory_indirect = !DETECT_OS_WINDOWS,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_depth_clamp_zero_one = true,
@@ -265,7 +266,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .EXT_depth_range_unrestricted = info->cls_eng3d >= VOLTA_A,
       .EXT_descriptor_buffer = info->cls_eng3d >= MAXWELL_A,
       .EXT_descriptor_indexing = true,
-      .EXT_device_generated_commands = info->cls_eng3d >= MAXWELL_B,
+      .EXT_device_generated_commands = !DETECT_OS_WINDOWS && info->cls_eng3d >= MAXWELL_B,
       .EXT_discard_rectangles = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
@@ -543,7 +544,7 @@ nvk_get_device_features(const struct nv_device_info *info,
       .pushDescriptor = true,
 
       /* VK_KHR_copy_memory_indirect */
-      .indirectMemoryCopy = true,
+      .indirectMemoryCopy = !DETECT_OS_WINDOWS,
 
       /* VK_KHR_cooperative_matrix */
       /* TU11X can run coop matrix but the performances are abysal */
@@ -695,8 +696,8 @@ nvk_get_device_features(const struct nv_device_info *info,
        *
        * See also nvk_cmd_buffer_alloc_qmd().
        */
-      .deviceGeneratedCommands = info->cls_eng3d >= MAXWELL_B,
-      .dynamicGeneratedPipelineLayout = info->cls_eng3d >= MAXWELL_B,
+      .deviceGeneratedCommands = !DETECT_OS_WINDOWS && info->cls_eng3d >= MAXWELL_B,
+      .dynamicGeneratedPipelineLayout = !DETECT_OS_WINDOWS && info->cls_eng3d >= MAXWELL_B,
 
       /* VK_EXT_dynamic_rendering_unused_attachments */
       .dynamicRenderingUnusedAttachments = true,
@@ -1597,22 +1598,6 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
       goto fail_nvkmd;
    }
 
-#ifndef __SWITCH__
-   if (!nvk_is_conformant(&nvkmd->dev_info) &&
-       !debug_get_bool_option("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", false)) {
-#ifdef NDEBUG
-      result = VK_ERROR_INCOMPATIBLE_DRIVER;
-#else
-      result = vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
-                         "WARNING: NVK is not well-tested on %s, pass "
-                         "NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1 "
-                         "if you know what you're doing.",
-                         nvkmd->dev_info.device_name);
-#endif
-      goto fail_nvkmd;
-   }
-#endif
-
    if (!nvk_is_conformant(&nvkmd->dev_info))
       vk_warn_non_conformant_implementation("NVK");
 
@@ -1687,7 +1672,8 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
       os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
                            &instance->drirc.misc.heap_memory_percent);
 #ifdef _WIN32
-   heap_size = MIN2(heap_size, adapter->memory_budget_bytes);
+   /* The KMD's ordinary ceiling: its memory trailer, or the legacy 512 MiB. */
+   heap_size = MIN2(heap_size, nvkmd_windows_memory_ceiling(nvkmd));
 #endif
    if (heap_size == 0) {
       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
@@ -1967,6 +1953,26 @@ nvk_GetPhysicalDeviceProperties2(
    VkPhysicalDeviceProperties2 *pProperties)
 {
    vk_common_GetPhysicalDeviceProperties2(physicalDevice, pProperties);
+#ifdef _WIN32
+   VK_FROM_HANDLE(nvk_physical_device, pdev, physicalDevice);
+   struct nvk_tir_properties *tir = vk_find_struct(pProperties->pNext, NVK_TIR_PROPERTIES_MESA);
+   if (tir)
+      tir->rasterSamples = pdev->info.chipset == 0x12e && pdev->info.cls_eng3d == MAXWELL_B ?
+                           VK_SAMPLE_COUNT_16_BIT : 0;
+   struct nvk_tir_color_properties *color =
+      vk_find_struct(pProperties->pNext, NVK_TIR_COLOR_PROPERTIES_MESA);
+   if (color)
+      color->rasterSamples = pdev->info.chipset == 0x12e && pdev->info.cls_eng3d == MAXWELL_B ?
+         VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT | VK_SAMPLE_COUNT_16_BIT : 0;
+   struct nvk_tir_msrt_properties *msrt =
+      vk_find_struct(pProperties->pNext, NVK_TIR_MSRT_PROPERTIES_MESA);
+   if (msrt) {
+      const bool supported = pdev->info.chipset == 0x12e && pdev->info.cls_eng3d == MAXWELL_B;
+      msrt->storageSamples = supported ?
+         VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT : 0;
+      msrt->typedResolve = supported;
+   }
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2028,6 +2034,28 @@ nvk_GetPhysicalDeviceMemoryProperties2(
             p->heapBudget[i] =
                vk_physical_device_heap_budget(available, percent, heap->size,
                                               used);
+
+#ifdef _WIN32
+            /* The values above are estimates: free system RAM and this
+             * process's vkAllocateMemory total. Once the segment group that
+             * VidMm charges for this heap has been measured on the device
+             * and selected, report VidMm's own budget and usage instead,
+             * bounded by the adapter ceiling.
+             */
+            struct tg_kmt_video_memory vidmm;
+            const bool measured =
+               nvkmd_windows_measured_memory(pdev->nvkmd, &pdev->vk.base, &vidmm);
+            struct tg_gpu_heap_budget budget =
+               tg_gpu_heap_budget(heap->size, measured ? &vidmm : NULL,
+                                  p->heapBudget[i], used);
+            /* Neither estimate sees the KMD's adapter-wide charge, which
+             * includes other processes. Its trailer bounds the budget. */
+            uint64_t headroom;
+            if (nvkmd_windows_memory_headroom(pdev->nvkmd, &pdev->vk.base, &headroom))
+               budget.budget = tg_gpu_bound_heap_budget(budget.budget, budget.usage, headroom);
+            p->heapBudget[i] = budget.budget;
+            p->heapUsage[i] = budget.usage;
+#endif
          }
 
          /* From the Vulkan 1.3.278 spec:

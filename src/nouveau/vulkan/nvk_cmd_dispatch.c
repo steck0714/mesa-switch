@@ -281,6 +281,26 @@ nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
                              qmd_addr_out, root_desc_addr_out, inline_qmd);
 }
 
+static void
+nvk_build_mme_add_cs_invocations(struct mme_builder *b,
+                                 struct mme_value64 count)
+{
+   struct mme_value accum_hi = nvk_mme_load_scratch(b, CS_INVOCATIONS_HI);
+   struct mme_value accum_lo = nvk_mme_load_scratch(b, CS_INVOCATIONS_LO);
+   struct mme_value64 accum = mme_value64(accum_lo, accum_hi);
+
+   mme_add64_to(b, accum, accum, count);
+
+   STATIC_ASSERT(NVK_MME_SCRATCH_CS_INVOCATIONS_HI + 1 ==
+                 NVK_MME_SCRATCH_CS_INVOCATIONS_LO);
+
+   mme_mthd(b, NVK_SET_MME_SCRATCH(CS_INVOCATIONS_HI));
+   mme_emit(b, accum.hi);
+   mme_emit(b, accum.lo);
+
+   mme_free_reg64(b, accum);
+}
+
 void
 nvk_mme_add_cs_invocations(struct mme_builder *b)
 {
@@ -297,20 +317,7 @@ nvk_mme_add_cs_invocations(struct mme_builder *b)
    struct mme_value64 count =
       mme_umul_32x64_64_free_srcs(b, local_size, cs2);
 
-   struct mme_value accum_hi = nvk_mme_load_scratch(b, CS_INVOCATIONS_HI);
-   struct mme_value accum_lo = nvk_mme_load_scratch(b, CS_INVOCATIONS_LO);
-   struct mme_value64 accum = mme_value64(accum_lo, accum_hi);
-
-   mme_add64_to(b, accum, accum, count);
-
-   STATIC_ASSERT(NVK_MME_SCRATCH_CS_INVOCATIONS_HI + 1 ==
-                 NVK_MME_SCRATCH_CS_INVOCATIONS_LO);
-
-   mme_mthd(b, NVK_SET_MME_SCRATCH(CS_INVOCATIONS_HI));
-   mme_emit(b, accum.hi);
-   mme_emit(b, accum.lo);
-
-   mme_free_reg64(b, accum);
+   nvk_build_mme_add_cs_invocations(b, count);
 }
 
 static void
@@ -350,6 +357,180 @@ nvk_push_direct_dispatch(struct nvk_cmd_buffer *cmd, uint64_t qmd_addr,
    if (internal)
       P_IMMD(p, NVA0C0, SET_RENDER_ENABLE_OVERRIDE, MODE_USE_RENDER_ENABLE);
 }
+
+static void
+mme_store_global(struct mme_builder *b,
+                 struct mme_value64 addr,
+                 struct mme_value v)
+{
+   mme_mthd(b, NV9097_SET_REPORT_SEMAPHORE_A);
+   mme_emit_addr64(b, addr);
+   mme_emit(b, v);
+   mme_emit(b, mme_imm(0x10000000));
+}
+
+static void
+mme_store_global_vec3_free_addr(struct mme_builder *b,
+                                struct mme_value64 addr,
+                                uint32_t offset,
+                                struct mme_value x,
+                                struct mme_value y,
+                                struct mme_value z)
+{
+   if (offset > 0)
+      mme_add64_to(b, addr, addr, mme_imm64(offset));
+
+   mme_store_global(b, addr, x);
+   mme_add64_to(b, addr, addr, mme_imm64(4));
+   mme_store_global(b, addr, y);
+   mme_add64_to(b, addr, addr, mme_imm64(4));
+   mme_store_global(b, addr, z);
+   mme_free_reg64(b, addr);
+}
+
+static void
+mme_store_root_desc_group_count(struct mme_builder *b,
+                                struct mme_value64 root_desc_addr,
+                                struct mme_value group_count_x,
+                                struct mme_value group_count_y,
+                                struct mme_value group_count_z)
+{
+   uint32_t root_desc_size_offset =
+      offsetof(struct nvk_root_descriptor_table, cs.group_count);
+   mme_store_global_vec3_free_addr(b, root_desc_addr,
+                                   root_desc_size_offset,
+                                   group_count_x,
+                                   group_count_y,
+                                   group_count_z);
+}
+
+static void
+mme_store_qmd_dispatch_size(struct mme_builder *b,
+                            struct mme_value64 qmd_addr,
+                            struct mme_value group_count_x,
+                            struct mme_value group_count_y,
+                            struct mme_value group_count_z)
+{
+   struct nak_qmd_dispatch_size_layout qmd_size_layout =
+      nak_get_qmd_dispatch_size_layout(b->devinfo);
+   assert(qmd_size_layout.y_start == qmd_size_layout.x_start + 32);
+
+   if (qmd_size_layout.z_start == qmd_size_layout.y_start + 32) {
+      mme_store_global_vec3_free_addr(b, qmd_addr,
+                                      qmd_size_layout.x_start / 8,
+                                      group_count_x,
+                                      group_count_y,
+                                      group_count_z);
+   } else {
+      mme_add64_to(b, qmd_addr, qmd_addr,
+                   mme_imm64(qmd_size_layout.x_start / 8));
+      mme_store_global(b, qmd_addr, group_count_x);
+
+      assert(qmd_size_layout.z_start == qmd_size_layout.y_start + 16);
+      struct mme_value group_count_yz =
+         mme_merge(b, group_count_y, group_count_z, 16, 16, 0);
+      mme_add64_to(b, qmd_addr, qmd_addr, mme_imm64(4));
+      mme_store_global(b, qmd_addr, group_count_yz);
+      mme_free_reg(b, group_count_yz);
+
+      mme_free_reg64(b, qmd_addr);
+   };
+}
+
+void
+nvk_mme_dispatch_indirect(struct mme_builder *b)
+{
+   if (b->devinfo->cls_eng3d >= TURING_A) {
+      /* Load everything before we switch to an indirect read */
+      struct mme_value64 dispatch_addr = mme_load_addr64(b);
+      struct mme_value64 root_desc_addr = mme_load_addr64(b);
+      struct mme_value64 qmd_addr = mme_load_addr64(b);
+      struct mme_value local_size = mme_load(b);
+
+      mme_tu104_read_fifoed(b, dispatch_addr, mme_imm(3));
+      mme_free_reg64(b, dispatch_addr);
+      struct mme_value group_count_x = mme_load(b);
+      struct mme_value group_count_y = mme_load(b);
+      struct mme_value group_count_z = mme_load(b);
+
+      mme_store_root_desc_group_count(b, root_desc_addr,
+                                      group_count_x,
+                                      group_count_y,
+                                      group_count_z);
+
+      mme_store_qmd_dispatch_size(b, qmd_addr,
+                                  group_count_x,
+                                  group_count_y,
+                                  group_count_z);
+
+      struct mme_value64 cs1 = mme_umul_32x32_64(b, group_count_y,
+                                                    group_count_z);
+      struct mme_value64 cs2 = mme_umul_32x32_64(b, group_count_x,
+                                                    local_size);
+      struct mme_value64 count = mme_mul64(b, cs1, cs2);
+      mme_free_reg64(b, cs1);
+      mme_free_reg64(b, cs2);
+
+      nvk_build_mme_add_cs_invocations(b, count);
+   } else {
+      struct mme_value group_count_x = mme_load(b);
+      struct mme_value group_count_y = mme_load(b);
+      struct mme_value group_count_z = mme_load(b);
+
+      struct mme_value64 root_desc_addr = mme_load_addr64(b);
+      mme_store_root_desc_group_count(b, root_desc_addr,
+                                      group_count_x,
+                                      group_count_y,
+                                      group_count_z);
+
+      struct mme_value64 qmd_addr = mme_load_addr64(b);
+      mme_store_qmd_dispatch_size(b, qmd_addr,
+                                  group_count_x,
+                                  group_count_y,
+                                  group_count_z);
+
+      /* Y and Z are 16b, so this cant't overflow */
+      struct mme_value cs1 =
+         mme_mul_32x32_32_free_srcs(b, group_count_y, group_count_z);
+      struct mme_value64 cs2 =
+         mme_umul_32x32_64_free_srcs(b, group_count_x, cs1);
+      struct mme_value local_size = mme_load(b);
+      struct mme_value64 count =
+         mme_umul_32x64_64_free_srcs(b, local_size, cs2);
+
+      nvk_build_mme_add_cs_invocations(b, count);
+   }
+}
+
+#ifdef _WIN32
+static void
+nvk_cmd_dispatch_indirect_windows(struct nvk_cmd_buffer *cmd,
+                                  uint64_t dispatch_addr,
+                                  uint64_t root_desc_addr,
+                                  uint64_t qmd_addr,
+                                  const uint32_t *inline_qmd)
+{
+   const uint32_t reserve_dw = 16 + TG_GPU_QMD_RECORD_WORDS;
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, reserve_dw);
+   nvk_push_legacy_host_wfi(p, SUBC_NV9097);
+
+   P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DISPATCH_INDIRECT));
+   nv_push_update_count(p, sizeof(VkDispatchIndirectCommand) / 4);
+   nvk_cmd_buffer_push_indirect(cmd, dispatch_addr,
+                                sizeof(VkDispatchIndirectCommand));
+
+   p = nvk_cmd_buffer_push(cmd, 9);
+   P_INLINE_DATA(p, root_desc_addr >> 32);
+   P_INLINE_DATA(p, root_desc_addr);
+   P_INLINE_DATA(p, qmd_addr >> 32);
+   P_INLINE_DATA(p, qmd_addr);
+   P_INLINE_DATA(p, nvk_compute_local_size(cmd));
+   nvk_push_legacy_host_wfi(p, SUBC_NV9097);
+   nvk_push_direct_dispatch(cmd, qmd_addr, inline_qmd, false);
+   nvk_cmd_buffer_flush_indirect_continuation(cmd);
+}
+#endif
+
 
 VKAPI_ATTR void VKAPI_CALL
 nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
@@ -499,13 +680,28 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    uint32_t global_size[3] = { 0, 0, 0 };
    nvk_flush_compute_state(cmd, base_workgroup, global_size);
 
+   uint32_t *inline_qmd = NULL;
+#ifdef _WIN32
+   uint32_t qmd[TG_GPU_QMD_WORDS] = {0};
+   if (nvk_cmd_buffer_compute_cls(cmd) < TURING_COMPUTE_A)
+      inline_qmd = qmd;
+#endif
    uint64_t qmd_addr = 0, root_desc_addr = 0;
    VkResult result = nvk_cmd_flush_cs_qmd(cmd, &cmd->state, global_size,
-                                          &qmd_addr, &root_desc_addr, NULL);
+                                          &qmd_addr, &root_desc_addr,
+                                          inline_qmd);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
+
+#ifdef _WIN32
+   if (nvk_cmd_buffer_compute_cls(cmd) < TURING_COMPUTE_A) {
+      nvk_cmd_dispatch_indirect_windows(cmd, dispatch_addr, root_desc_addr,
+                                        qmd_addr, inline_qmd);
+      return;
+   }
+#endif
 
 #ifdef HAVE_SWITCH_PLATFORM
    nvk_cmd_buffer_switch_sync_host(cmd);

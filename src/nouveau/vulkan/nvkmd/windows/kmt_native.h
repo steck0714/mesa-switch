@@ -4,6 +4,9 @@
 
 #include <stdbool.h>
 #include "kmt.h"
+#include "memory_abi.h"
+#include "memory_budget.h"
+#include "submit_abi.h"
 
 #define TG_KMT_PAGE_SIZE UINT64_C(4096)
 #define TG_KMT_VA_START UINT64_C(0x10000)
@@ -38,6 +41,41 @@ struct tg_kmt_va {
    uint64_t address, size;
    uint64_t reserved_base, reserved_size;
 };
+
+/* A second device's reference to the same runtime-owned backing. It does not
+ * allocate memory or own the producer's handles, and is not charged twice to
+ * the local allocator's byte counter. VidMm still admits this device's own
+ * residency reference. Close only after the actual submitting GPU completes. */
+struct tg_kmt_runtime_alias {
+   uint32_t device, resource, allocation;
+};
+
+LONG tg_kmt_open_runtime_alias(struct tg_kmt_device *dev, uint32_t resource,
+                              uint64_t expected_bytes, struct tg_kmt_runtime_alias *alias);
+/* Failed close preserves the handles. Open may also return a live alias when
+ * its unwind fails; the caller must retain it for cleanup, never use it. */
+LONG tg_kmt_close_runtime_alias(const struct tg_kmt_device *dev,
+                               struct tg_kmt_runtime_alias *alias);
+
+/* D3DKMT_QUERYSTATISTICS_SEGMENT outputs, unmodified. `properties` holds the
+ * raw SegmentProperties bits; their layout depends on the OS WDDM level.
+ */
+struct tg_kmt_segment_statistics {
+   uint64_t commit_limit, committed, resident, properties;
+   uint32_t aperture;
+};
+
+/* Both queries open and close their own adapter handle and need no device.
+ * A failure returns the first failing NTSTATUS and leaves the outputs zero.
+ */
+LONG tg_kmt_query_video_memory(const struct tg_gpu_adapter_info *adapter,
+                               struct tg_kmt_video_memory groups[TG_KMT_MEMORY_GROUPS]);
+LONG tg_kmt_query_segment(const struct tg_gpu_adapter_info *adapter, uint32_t segment,
+                          struct tg_kmt_segment_statistics *statistics);
+/* The KMD's memory trailer (memory_abi.h), copied unvalidated. An older KMD
+ * succeeds and leaves it zero; check tg_gpu_memory_info_valid before use. */
+LONG tg_kmt_query_memory(const struct tg_gpu_adapter_info *adapter,
+                         struct tg_gpu_memory_info *memory);
 
 LONG tg_kmt_open_device(struct tg_kmt_device *dev,
                         const struct tg_gpu_adapter_info *adapter);
@@ -92,5 +130,22 @@ LONG tg_kmt_signal_gpu(uint32_t context, uint32_t count,
                        const uint32_t *handles, const uint64_t *values);
 LONG tg_kmt_submit(uint32_t context, uint64_t address, const void *words,
                     uint32_t bytes);
+/* Allocation handles must belong to the device owning context. */
+LONG tg_kmt_submit_primaries(uint32_t context, uint64_t address, const void *words,
+                           uint32_t bytes, uint32_t count, const uint32_t *allocations);
+
+LONG tg_kmt_submit_indirect(uint32_t context, uint64_t address, const void *words,
+                            uint32_t bytes,
+                            const struct tg_gpu_submit_indirect *indirect,
+                            uint32_t count, const uint32_t *allocations);
+
+/* Submit an already-built version 1/2 private payload, without allocating or
+ * recopying its command words. The caller owns the serialized span and keeps
+ * it unchanged until this call returns, on success or failure. KMT/KMD capture
+ * and validation are unchanged; address is still the originating GPU VA.
+ */
+LONG tg_kmt_submit_payload(uint32_t context, uint64_t address,
+                           const void *payload, uint32_t payload_bytes,
+                           uint32_t count, const uint32_t *allocations);
 
 #endif

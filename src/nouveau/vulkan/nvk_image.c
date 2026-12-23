@@ -1297,7 +1297,7 @@ nvk_image_init(struct nvk_device *dev,
    }
 
    if (image->zcull.nil.size_B > 0) {
-      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_INVALID);
+      assert(IMAGE_DRM_FORMAT_MOD(image) == DRM_FORMAT_MOD_INVALID);
       plane_offset_B = align64(plane_offset_B, image->zcull.nil.align_B);
       image->zcull.plane_offset_B = plane_offset_B;
       plane_offset_B += image->zcull.nil.size_B;
@@ -1307,7 +1307,7 @@ nvk_image_init(struct nvk_device *dev,
    }
 
    if (image->stencil_copy_temp.nil.size_B > 0) {
-      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_INVALID);
+      assert(IMAGE_DRM_FORMAT_MOD(image) == DRM_FORMAT_MOD_INVALID);
       plane_offset_B =
          align64(plane_offset_B, image->stencil_copy_temp.plane_align_B);
       image->stencil_copy_temp.plane_offset_B = plane_offset_B;

@@ -172,15 +172,15 @@ static void test_copy_stream(void)
 }
 
 struct range_checks {
-    struct tg_gpu_texture_pool_range expected[2];
-    enum tg_gpu_pitch_access access[2];
+    struct tg_gpu_texture_pool_range expected[8];
+    enum tg_gpu_pitch_access access[8];
     unsigned next;
 };
 
 static bool check_range(void *data, uint64_t base, uint64_t end, enum tg_gpu_pitch_access access)
 {
     struct range_checks *checks = data;
-    if (checks->next >= 2)
+    if (checks->next >= 8)
         return false;
     const unsigned index = checks->next++;
     const struct tg_gpu_texture_pool_range *range = &checks->expected[index];
@@ -782,6 +782,237 @@ static void test_native_umd_barrier(void)
     assert(!memcmp(push + TG_GPU_QMD_WORDS, qmd, sizeof(qmd)));
 }
 
+static void test_indirect_and_xfb_streams(void)
+{
+    const struct tg_gpu_command_va va = {0x300000000, 0x80000000, 0x80100000};
+    struct tg_gpu_command_info info;
+    struct tg_gpu_program_state programs = {
+        .end = {[TG_GPU_PROGRAM_3D] = 0x200000000, [TG_GPU_PROGRAM_COMPUTE] = 0x200000000},
+        .graphics_enabled = 1u << 1,
+        .graphics_offset = {[1] = 0x30},
+    };
+
+    /* Stream-out buffer bindings and conditional rendering. */
+    uint32_t xfb_cond[] = {
+        INCR(0, NVB197_SET_STREAM_OUT_BUFFER_ENABLE(0), 4), 1, 0, 0x50000, 64,
+        INCR(0, NVB197_SET_STREAM_OUT_BUFFER_ENABLE(1), 4), 0, 0, 0, 0,
+        INCR(0, NVB197_SET_GLOBAL_RENDER_ENABLE_A, 3), 0, 0x60000,
+        NVB197_SET_GLOBAL_RENDER_ENABLE_C_MODE_CONDITIONAL,
+        INCR(0, NVB197_SET_GLOBAL_RENDER_ENABLE_A, 3), 0, 0,
+        NVB197_SET_GLOBAL_RENDER_ENABLE_C_MODE_TRUE,
+    };
+    assert(tg_gpu_inspect_command_stream(xfb_cond, sizeof(xfb_cond), &va, &info));
+    assert(info.va_end == 0x60020);
+    struct range_checks xfb_checks = {
+        .expected = {{0x50000, 0x50040}, {0x60000, 0x60020}},
+        .access = {TG_GPU_PITCH_WRITE, TG_GPU_PITCH_READ_ONLY},
+    };
+    assert(tg_gpu_check_command_mappings(xfb_cond, sizeof(xfb_cond), &programs, check_range, &xfb_checks));
+    assert(xfb_checks.next == 2);
+    xfb_cond[3] = 0x50002; /* unaligned XFB address */
+    assert(!tg_gpu_validate_command_stream(xfb_cond, sizeof(xfb_cond)));
+    xfb_cond[3] = 0x50000;
+    xfb_cond[8] = 0x50000; /* disabled slot must zero address */
+    assert(!tg_gpu_validate_command_stream(xfb_cond, sizeof(xfb_cond)));
+    xfb_cond[8] = 0;
+    xfb_cond[12] = 0x60008; /* conditional render enable requires 16B alignment */
+    assert(!tg_gpu_validate_command_stream(xfb_cond, sizeof(xfb_cond)));
+    xfb_cond[12] = 0x60000;
+
+    /* Indirect Draw / DrawIndexed / XFB Draw / XFB Counter Load. */
+    uint32_t draw_ind[] = {
+        IMMD(0, NVB06F_WFI, NVB06F_WFI_SCOPE_ALL),
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_DRAW_INDIRECT), 12),
+        2, 1, /* 2 draws, 1 pad word -> 2 * (4 + 1) = 10 indirect words */
+    };
+    struct tg_gpu_submit_indirect ind = {.address = 0x70000, .bytes = 40, .suffix_offset = 0};
+    assert(tg_gpu_inspect_indirect_command_stream(draw_ind, sizeof(draw_ind), &ind, &va, &info));
+    assert(info.va_end == 0x70028 && info.requires_mme && info.requires_cb0 &&
+           info.requires_program == (1u << TG_GPU_PROGRAM_3D));
+    programs.end[TG_GPU_PROGRAM_3D] = 0x200000000;
+    struct range_checks ind_checks = {
+        .expected = {{0x70000, 0x70028}, {0x100000030, 0x100000900}},
+        .access = {TG_GPU_PITCH_READ, TG_GPU_PITCH_READ_ONLY},
+    };
+    assert(tg_gpu_check_stream_mappings(draw_ind, sizeof(draw_ind), &ind, &programs, check_range, &ind_checks));
+    assert(ind_checks.next == 2);
+
+    /* Missing WFI or intervening draw before indirect call must be rejected. */
+    assert(!tg_gpu_inspect_indirect_command_stream(draw_ind + 1, sizeof(draw_ind) - 4, &ind, &va, &info));
+    const uint32_t bad_intervening[] = {
+        IMMD(0, NVB06F_WFI, NVB06F_WFI_SCOPE_ALL),
+        IMMD(0, NVB197_DRAW_VERTEX_ARRAY, 3),
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_DRAW_INDIRECT), 6),
+        1, 0,
+    };
+    const struct tg_gpu_submit_indirect single_draw = {.address = 0x70000, .bytes = 16, .suffix_offset = 0};
+    assert(!tg_gpu_inspect_indirect_command_stream(bad_intervening, sizeof(bad_intervening), &single_draw, &va, &info));
+
+    /* DrawIndexedIndirect, XfbDrawIndirect, XfbCounterLoad. */
+    const uint32_t idx_ind[] = {
+        INCR(0, NVB06F_WFI, 1), NVB06F_WFI_SCOPE_ALL,
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_DRAW_INDEXED_INDIRECT), 7),
+        1, 0,
+    };
+    const struct tg_gpu_submit_indirect single_idx = {.address = 0x71000, .bytes = 20, .suffix_offset = 0};
+    assert(tg_gpu_inspect_indirect_command_stream(idx_ind, sizeof(idx_ind), &single_idx, &va, &info));
+    assert(info.va_end == 0x71014);
+
+    const uint32_t xfb_draw[] = {
+        IMMD(0, NVB06F_WFI, NVB06F_WFI_SCOPE_ALL),
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_XFB_DRAW_INDIRECT), 3),
+        4, 16,
+    };
+    const struct tg_gpu_submit_indirect word_ind = {.address = 0x72000, .bytes = 4, .suffix_offset = 0};
+    assert(tg_gpu_inspect_indirect_command_stream(xfb_draw, sizeof(xfb_draw), &word_ind, &va, &info));
+    assert(info.va_end == 0x72004 && info.requires_program == (1u << TG_GPU_PROGRAM_3D));
+
+    uint32_t xfb_load[] = {
+        IMMD(0, NVB06F_WFI, NVB06F_WFI_SCOPE_ALL),
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_XFB_COUNTER_LOAD), 2),
+        3,
+    };
+    assert(tg_gpu_inspect_indirect_command_stream(xfb_load, sizeof(xfb_load), &word_ind, &va, &info));
+    assert(info.va_end == 0x72004 && !info.requires_program);
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        xfb_load[2] = slot;
+        uint32_t prepared[3];
+        memcpy(prepared, xfb_load, sizeof(prepared));
+        assert(tg_gpu_prepare_indirect_command_stream(prepared, sizeof(prepared), &word_ind, &va, &info));
+        assert(prepared[2] == 8 * slot && xfb_load[2] == slot);
+        struct range_checks counter = {
+            .expected = {{0x72000, 0x72004}}, .access = {TG_GPU_PITCH_READ},
+        };
+        assert(tg_gpu_check_stream_mappings(prepared, sizeof(prepared), &word_ind,
+                                            &programs, check_range, &counter));
+        assert(counter.next == 1);
+    }
+    xfb_load[2] = 4; /* stream index >= 4 */
+    assert(!tg_gpu_inspect_indirect_command_stream(xfb_load, sizeof(xfb_load), &word_ind, &va, &info));
+
+    /* DispatchIndirect: prefix + 3-word indirect + suffix with [root, qmd_zero, local_size, WFI, QMD, PCAS]. */
+    enum { SUFFIX = 3, Q_HDR = SUFFIX + 7, PCAS = Q_HDR + 1 + TG_GPU_QMD_RECORD_WORDS };
+    uint32_t disp[PCAS + 3] = {
+        [0] = INCR(0, NVB06F_WFI, 1),
+        [1] = NVB06F_WFI_SCOPE_ALL,
+        [2] = ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_DISPATCH_INDIRECT), 8),
+        [SUFFIX + 0] = 0,
+        [SUFFIX + 1] = 0x90000, /* root_desc VA (256B aligned) */
+        [SUFFIX + 2] = 0,
+        [SUFFIX + 3] = 0,
+        [SUFFIX + 4] = 64,      /* local_size = 8 * 8 * 1 */
+        [SUFFIX + 5] = INCR(0, NVB06F_WFI, 1),
+        [SUFFIX + 6] = NVB06F_WFI_SCOPE_ALL,
+        [Q_HDR] = NONINCR(1, NVB1C0_NO_OPERATION, TG_GPU_QMD_RECORD_WORDS),
+        [PCAS] = INCR(1, NVB1C0_SEND_PCAS_A, 1),
+        [PCAS + 2] = IMMD(1, NVB1C0_SEND_SIGNALING_PCAS_B, 3),
+    };
+    uint32_t *qmd = disp + Q_HDR + 1;
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, PROGRAM_OFFSET, 0x200);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, API_VISIBLE_CALL_LIMIT, 1);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_WIDTH, 1);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_HEIGHT, 1);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_DEPTH, 1);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, QMD_VERSION, 6);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, CTA_THREAD_DIMENSION0, 8);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, CTA_THREAD_DIMENSION1, 8);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, CTA_THREAD_DIMENSION2, 1);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, L1_CONFIGURATION, 1);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, REGISTER_COUNT, 16);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, SASS_VERSION, 0x30);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_VALID, 0, 1);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_LOWER, 0, 0x90000);
+    NVVAL_MW_SET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_SIZE, 0, 256);
+
+    const struct tg_gpu_submit_indirect disp_ind = {
+        .address = 0x73000, .bytes = 12, .suffix_offset = SUFFIX * sizeof(uint32_t),
+    };
+    assert(tg_gpu_inspect_indirect_command_stream(disp, sizeof(disp), &disp_ind, &va, &info));
+    assert(info.requires_mme && info.requires_program == (1u << TG_GPU_PROGRAM_COMPUTE));
+
+    uint32_t staged[PCAS + 3];
+    memcpy(staged, disp, sizeof(disp));
+    assert(tg_gpu_prepare_indirect_command_stream(staged, sizeof(staged), &disp_ind, &va, &info));
+    const uint64_t qmd_va = ((va.reserved_base + TG_GPU_COMMAND_QMD + (Q_HDR + 1) * 4u) + 255u) & ~UINT64_C(255);
+    assert(info.has_qmd);
+    assert(staged[SUFFIX + 2] == (uint32_t)(qmd_va >> 32));
+    assert(staged[SUFFIX + 3] == (uint32_t)qmd_va);
+    assert(staged[PCAS + 1] == (uint32_t)(qmd_va >> 8));
+
+    programs.end[TG_GPU_PROGRAM_COMPUTE] = 0x200000000;
+    struct range_checks disp_checks = {
+        .expected = {
+            {0x73000, 0x7300c},         /* indirect buffer */
+            {0x9000c, 0x90018},         /* root_desc cs.group_count[3] writable */
+            {0x100000200, 0x100000a80}, /* compute program */
+            {0x90000, 0x90100},         /* QMD cbuf 0 */
+        },
+        .access = {
+            TG_GPU_PITCH_READ,
+            TG_GPU_PITCH_WRITE,
+            TG_GPU_PITCH_READ_ONLY,
+            TG_GPU_PITCH_READ,
+        },
+    };
+    assert(tg_gpu_check_stream_mappings(staged, sizeof(staged), &disp_ind, &programs,
+                                        check_range, &disp_checks));
+    assert(disp_checks.next == 4);
+
+    /* Corrupt local_size mismatch or nonzero unpatched qmd_addr must fail. */
+    disp[SUFFIX + 4] = 32;
+    assert(!tg_gpu_inspect_indirect_command_stream(disp, sizeof(disp), &disp_ind, &va, &info));
+    disp[SUFFIX + 4] = 64;
+    disp[SUFFIX + 3] = 0x1000;
+    assert(!tg_gpu_inspect_indirect_command_stream(disp, sizeof(disp), &disp_ind, &va, &info));
+}
+
+static void test_pipeline_statistics_stream(void)
+{
+    /* Combined 3D + compute VK_QUERY_TYPE_PIPELINE_STATISTICS stream emitted
+     * for DXVK D3D11_QUERY_PIPELINE_STATISTICS: clears 3D report + CS scratch,
+     * enables 3D counters via MME, accumulates direct CS invocations via MME,
+     * writes 3D 4-word report + CS 2-word report, disables counters, releases
+     * 1-word availability, and acquires availability before copy-query meta.
+     */
+    const struct tg_gpu_command_va va = {0x100050000, 0x100020000, 0x100030000};
+    struct tg_gpu_command_info info;
+    const uint32_t stat_report =
+        NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, OPERATION, REPORT_ONLY) |
+        NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, PIPELINE_LOCATION, VERTEX_SHADER) |
+        NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, REPORT, VS_INVOCATIONS) |
+        NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, STRUCTURE_SIZE, FOUR_WORDS) |
+        NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, FLUSH_DISABLE, TRUE);
+    const uint32_t avail_release =
+        NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, OPERATION, RELEASE) |
+        NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, RELEASE, AFTER_ALL_PRECEEDING_WRITES_COMPLETE) |
+        NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, PIPELINE_LOCATION, ALL) |
+        NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, STRUCTURE_SIZE, ONE_WORD);
+    const uint32_t avail_acquire =
+        NVDEF(NVB06F, SEMAPHORED, OPERATION, ACQ_GEQ) |
+        NVDEF(NVB06F, SEMAPHORED, ACQUIRE_SWITCH, ENABLED) |
+        NVDEF(NVB06F, SEMAPHORED, RELEASE_SIZE, 4BYTE);
+
+    uint32_t stream[] = {
+        IMMD(0, NVB197_CLEAR_REPORT_VALUE, NVB197_CLEAR_REPORT_VALUE_TYPE_VS_INVOCATIONS),
+        IMMD(0, NVB197_SET_MME_SHADOW_SCRATCH(3), 0),
+        IMMD(0, NVB197_SET_MME_SHADOW_SCRATCH(4), 0),
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_SET_STATISTICS_COUNTERS), 2), 1, 0x4,
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS), 4), 2, 2, 2, 1,
+        INCR(0, NVB197_SET_REPORT_SEMAPHORE_A, 4), 1, 0x40100, 0, stat_report,
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_WRITE_CS_INVOCATIONS), 2), 1, 0x40110,
+        IMMD(0, NVB197_FLUSH_PENDING_WRITES, 0),
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_SET_STATISTICS_COUNTERS), 2), 0, 0x4,
+        INCR(0, NVB197_SET_REPORT_SEMAPHORE_A, 4), 1, 0x40000, 1, avail_release,
+        INCR(0, NVB06F_SEMAPHOREA, 4), 1, 0x40000, 1, avail_acquire,
+    };
+    assert(tg_gpu_inspect_command_stream(stream, sizeof(stream), &va, &info));
+    assert(info.requires_mme && info.va_end == 0x100040118);
+
+    /* Unaligned CS report address must fail. */
+    stream[18] = 0x40112;
+    assert(!tg_gpu_inspect_command_stream(stream, sizeof(stream), &va, &info));
+}
+
 int main(void)
 {
     uint32_t w[16]={0x20010000,0xb197,0x20020100,0x20010014,0xdeadbeef,0};
@@ -837,5 +1068,7 @@ int main(void)
     test_shader_local_memory();
     test_captured_qmd();
     test_native_umd_barrier();
+    test_indirect_and_xfb_streams();
+    test_pipeline_statistics_stream();
     puts("B06F packets, GM20B MME and command address ranges passed");return 0;
 }
