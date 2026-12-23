@@ -33,7 +33,7 @@ jobs:
           $win = 'src/nouveau/vulkan/nvkmd/windows'
           New-Item -ItemType Directory -Force out | Out-Null
           $flags = @('--target=aarch64-pc-windows-msvc', '/c', '/std:c11', '/W4', '/WX',
-            '-Wno-nonportable-include-path', '/D_ARM64_', "/imsvc$($sdk.FullName)\um",
+            '-Wno-nonportable-include-path', '/D_ARM64_', '/D_CRT_SECURE_NO_WARNINGS', "/imsvc$($sdk.FullName)\um",
             "/imsvc$($sdk.FullName)\shared")
           function Invoke-Cc([string]$name, [string[]]$extra, [string]$source) {
             $log = & clang-cl @flags @extra "/Foout\$name" -- "$win/$source" 2>&1 | Out-String
