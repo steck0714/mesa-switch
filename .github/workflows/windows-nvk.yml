@@ -215,6 +215,7 @@ jobs:
           endian = 'little'
           INI
           set -o pipefail
+          meson subprojects download dxbc-spirv
           python3 tegra-x1-wddm/tools/build_tgd3d.py --out "$RUNNER_TEMP/tgd3d" \
             --work-dir "$RUNNER_TEMP/tgd3d-work" --cross-file "$RUNNER_TEMP/tgd3d.ini" \
             --sdk-include "$SDK_INCLUDE" --wdk-include "$WDK_INCLUDE" 2>&1 | tee build.log
