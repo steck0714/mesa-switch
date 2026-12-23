@@ -264,7 +264,7 @@ jobs:
 
   kmd:
     name: Kernel drivers (ARM64, unsigned, no firmware)
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -273,9 +273,11 @@ jobs:
           filter: blob:none
       - name: Install host packages
         run: |
-          brew install llvm lld glslang spirv-tools
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 clang-tools-22 lld-22 llvm-22 glslang-tools spirv-tools
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
       - name: Fetch SDK and WDK from NuGet
         run: |
           bash .github/scripts/fetch-nuget.sh microsoft.windows.sdk.cpp sdk SDK_INCLUDE
