@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "../core/execute.h"
 #include "../core/gpfifo.h"
+#include "tg_aligned.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -638,7 +639,7 @@ static void gr_model_reset(struct gr_timeout_model *m,uint32_t *userd,uint32_t *
 static void test_graphics_priv_timeouts(void)
 {
     static _Alignas(4096) uint8_t arena[TG_GPU_ARENA_BYTES];
-    uint32_t *work_buf=aligned_alloc(4096,TG_GPU_GR_CHANNEL_WORK_BYTES);
+    uint32_t *work_buf=tg_aligned_alloc(4096,TG_GPU_GR_CHANNEL_WORK_BYTES);
     struct gr_timeout_model m={.regs=calloc(1,0x600000)};
     assert(work_buf && m.regs);
     uint8_t nonctx[]={0x80,0,0x40,0, 0x34,0x12,0,0};
@@ -719,5 +720,5 @@ static void test_graphics_priv_timeouts(void)
     assert(!m.regs[0x400500/4] && !m.regs[0x40013c/4] && !m.regs[0x400138/4] &&
            !m.regs[0x400130/4] && !m.regs[0x400134/4]);
 
-    free(m.regs);free(work_buf);
+    free(m.regs);tg_aligned_free(work_buf);
 }

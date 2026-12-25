@@ -73,6 +73,10 @@ void TgGpuReadSchedulingPolicy(void)
                                   settings,NULL,NULL);
 }
 
+#if defined(DXGKDDI_INTERFACE_VERSION_WDDM2_9) || defined(DXGKDDI_INTERFACE_VERSION_WDDM3_0)
+#define TG_HAVE_64BIT_ONLY_CAPS 1
+#endif
+#ifdef TG_HAVE_64BIT_ONLY_CAPS
 /* RtlQueryRegistryValues expands REG_MULTI_SZ into individual REG_SZ
  * callbacks. Empty slots do not name a user-mode driver. */
 static NTSTATUS NTAPI wow_slot(PWSTR name, ULONG type, PVOID data, ULONG bytes,
@@ -104,6 +108,7 @@ static NTSTATUS query_64bit_caps(TG_GPU_ADAPTER *adapter, const DXGKARG_QUERYADA
     RtlCopyMemory(a->pOutputData,&caps,sizeof(caps));
     return STATUS_SUCCESS;
 }
+#endif
 
 static NTSTATUS buffers(const DXGKARG_QUERYADAPTERINFO *a, UINT input, UINT output)
 {
@@ -151,9 +156,11 @@ static NTSTATUS query_adapter_info(HANDLE adapter, const DXGKARG_QUERYADAPTERINF
         return STATUS_SUCCESS;
     }
     switch (a->Type) {
+#ifdef TG_HAVE_64BIT_ONLY_CAPS
     case DXGKQAITYPE_64BITONLYCAPS:
         status=buffers(a,0,RTL_SIZEOF_THROUGH_FIELD(DXGK_64_BIT_ONLY_CAPS,Value));
         return NT_SUCCESS(status) ? query_64bit_caps(adapter,a) : status;
+#endif
     case DXGKQAITYPE_DRIVERCAPS: {
         DXGK_DRIVERCAPS caps={0};
         const UINT bytes=TG_GPU_DRIVER_CAPS_BYTES;

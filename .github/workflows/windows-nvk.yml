@@ -296,6 +296,10 @@ jobs:
             python3 tegra-x1-wddm/tools/build.py $common --display --probe --keep-fan --windows-tests \
               --native-test-version 161 --out "$RUNNER_TEMP/display"
             python3 tegra-x1-wddm/tools/build.py $common --render --out "$RUNNER_TEMP/render"
+            erista="--mesa . --wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE"
+            python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py $erista --display --probe --windows-tests \
+              --native-test-version 161 --out "$RUNNER_TEMP/erista-display"
+            python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py $erista --render --out "$RUNNER_TEMP/erista-render"
           } 2>&1 | tee build.log
       - name: Collect
         run: |
@@ -303,6 +307,10 @@ jobs:
           cp -R "$RUNNER_TEMP/display/kit" dist/display-and-probe
           cp -R "$RUNNER_TEMP/render/kit" dist/render-only
           cp "$RUNNER_TEMP"/display/*.exe dist/tests/
+          mkdir -p dist/erista/tests
+          cp -R "$RUNNER_TEMP/erista-display/kit" dist/erista/display-and-probe
+          cp -R "$RUNNER_TEMP/erista-render/kit" dist/erista/render-only
+          cp "$RUNNER_TEMP"/erista-display/*.exe dist/erista/tests/
       - uses: actions/upload-artifact@v4
         with:
           name: kmd-windows-arm64
@@ -412,6 +420,7 @@ jobs:
             nvk\test-kmt-displayable.exe, nvk\test-kmt-memory.exe, nvk\test-win32-image-flags.exe,
             nvk\test-win32-pacing.exe, nvk\test-exec-transport.exe, tgd3d\tgd3d-contracts.exe)
           if (Test-Path kmd\tests) { $tests += Get-ChildItem kmd\tests\test-*.exe }
+          if (Test-Path kmd\erista\tests) { $tests += Get-ChildItem kmd\erista\tests\test-*.exe }
           $failed = @()
           foreach ($test in $tests) {
             $out = "$($test.BaseName).log"

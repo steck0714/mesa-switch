@@ -44,6 +44,8 @@ parser.add_argument("--nvdec-firmware", type=Path,
                     help="external nvidia/tegra210/nvdec.bin for NVDEC host tests")
 parser.add_argument("--nvdec-sample", type=Path,
                     help="720p H.264 Annex B sample for NVDEC parser/command tests")
+parser.add_argument("--therm-slowdown", action="store_true",
+                    help="enable the GM20B thermal and over-current clock slowdown (untested on hardware)")
 parser.add_argument("--without-firmware", action="store_true",
                     help="build --probe, --render or --display packages without the external NVIDIA firmware")
 args = parser.parse_args()
@@ -183,11 +185,21 @@ subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 str(root / "platform/t214_dc.c"), str(root / "tests/test_dc_rotation.c"),
                 "-o", str(rotation_test)], check=True)
 subprocess.run([str(rotation_test.resolve())], check=True)
+dock_relink_test = args.out / "test-dock-relink"
+subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                str(root / "tests/test_dock_relink.c"), "-o", str(dock_relink_test)], check=True)
+subprocess.run([str(dock_relink_test.resolve())], check=True)
+therm_defs = ["-DTG_GPU_THERM_SLOWDOWN=1"] if args.therm_slowdown else []
 frontend_test = args.out / "test-t214-frontend"
 subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                str(root / "platform/t214_frontend.c"), str(root / "tests/test_frontend.c"),
+                str(root / "platform/t214_frontend.c"), str(root / "tests/test_frontend.c"), *therm_defs,
                 "-o", str(frontend_test)], check=True)
 subprocess.run([str(frontend_test.resolve())], check=True)
+therm_test = args.out / "test-t214-frontend-therm"
+subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-DTG_GPU_THERM_SLOWDOWN=1",
+                str(root / "platform/t214_frontend.c"), str(root / "tests/test_frontend.c"),
+                "-o", str(therm_test)], check=True)
+subprocess.run([str(therm_test.resolve())], check=True)
 interrupt_test=args.out / "test-interrupt"
 subprocess.run([args.cc,"-std=c11","-O2","-Wall","-Wextra","-Werror",
                 str(root / "platform/t214_interrupt.c"),str(root / "tests/test_interrupt.c"),
@@ -321,6 +333,17 @@ includes = [args.wdk_include / "km/crt", args.wdk_include / "km",
             args.wdk_include / "shared", args.sdk_include / "shared",
             args.sdk_include / "ucrt"]
 windows_abi = root.parent / "src/nouveau/vulkan/nvkmd/windows"
+def d3dgpu_pa_has_padding():
+    for inc in (args.wdk_include, args.sdk_include):
+        header = inc / "shared" / "d3dukmdt.h"
+        if header.is_file():
+            m = re.search(r"typedef\s+struct\s+_D3DGPU_PHYSICAL_ADDRESS\s*\{(.*?)\}",
+                          header.read_text(errors="ignore"), re.S)
+            if m:
+                return "Padding" in m.group(1)
+    return False
+pa_defs = ["/DTG_D3DGPU_PA_HAS_PADDING=1"] if d3dgpu_pa_has_padding() else []
+print("D3DGPU_PHYSICAL_ADDRESS.Padding:", "present" if pa_defs else "absent (check skipped)")
 flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/kernel",
          "/GS-", "/Gy", "/Zl", "/O2", "/W4", "/WX", "/std:c11",
          "/clang:-ffreestanding", "-Wno-microsoft-anon-tag", "-Wno-pragma-pack",
@@ -329,6 +352,7 @@ flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/kernel",
          "/DNTDDI_VERSION=0x0A00000C", "/DNDEBUG",
          f"/DTG_GPU_RENDER_KHZ={args.render_gpu_khz}",
          "/DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM2_6",
+         *pa_defs, *[d.replace("-D", "/D") for d in therm_defs],
          f"/I{windows_abi}", *[f"/I{p}" for p in mesa_includes],
          *[f"/imsvc{p}" for p in includes]]
 objects = []
@@ -567,6 +591,21 @@ if args.windows_tests:
                     f"/out:{args.out / 'test-dock.exe'}",str(dock_test),str(dock_video_modes),
                     str(args.out / "dock_modes.obj"),str(sdk_lib)],check=True)
 
+def strip_firmware(inf):
+    if not args.without_firmware:
+        return
+    names = {*gr_names, *acr_names}
+    lines, section = [], None
+    for line in inf.read_text().splitlines():
+        if line.startswith("["):
+            section = line.strip()
+        if section == "[FirmwareFiles]" or line.startswith("FirmwareFiles="):
+            continue
+        if section == "[SourceDisksFiles]" and line.split("=")[0] in names:
+            continue
+        lines.append(line.replace(",FirmwareFiles", ""))
+    inf.write_text("\n".join(lines) + "\n")
+
 def copy_firmware(dest):
     if args.without_firmware:
         return
@@ -663,6 +702,7 @@ if build_miniport:
         (dest / inf.name).write_text(render_inf)
     else:
         shutil.copyfile(inf, dest / inf.name)
+    strip_firmware(dest / inf.name)
     copy_firmware(dest)
     package = "WDDM display" if args.display else "MCDM"
     print(f"Unsigned {package} package: {dest}; requires catalog generation and signing.")
@@ -705,5 +745,7 @@ if args.probe:
                         "/timestamp:0", f"/out:{dest / (name + '.sys')}",
                         str(obj), str(support), *map(str, libs)], check=True)
         shutil.copyfile(inf, dest / inf.name)
+        if name == "tegragpuprobe":
+            strip_firmware(dest / inf.name)
     built = "probe (existing SwitchFan package preserved)" if args.keep_fan else "probe/bridge"
     print(f"Unsigned experimental {built}: {kit}; requires catalog generation and signing.")

@@ -3,6 +3,7 @@
 #include "../platform/t214_gr_context.h"
 #include "../core/gr_draw.h"
 #include "../core/gm20b_mmu.h"
+#include "tg_aligned.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -177,7 +178,7 @@ static enum tg_gpu_gr_context_result run(struct model *m,struct tg_gpu_gr_netlis
 int main(int argc,char **argv)
 {
     struct model m={.regs=calloc(1,0x600000),.inst=calloc(1,4096),
-        .work=aligned_alloc(4096,TG_GPU_GR_CHANNEL_WORK_BYTES)};
+        .work=tg_aligned_alloc(4096,TG_GPU_GR_CHANNEL_WORK_BYTES)};
     struct tg_gpu_gr_context_status s;
     uint32_t ctx[]={0x400080,0,0x1234},bundle[]={0xe100,0xabc},method[]={0x100,0x55};
     struct tg_gpu_gr_netlist net={0};
@@ -259,7 +260,7 @@ int main(int argc,char **argv)
         if(test==4)m.save_fail=true;if(test==5)m.no_image=true;
         if(test==6)m.bad_magic=true;if(test==7)m.busy_reg=0x70010;
         if(test==8)m.pri=true;
-        const unsigned expected[]={TG_GPU_GR_CTX_TIMEOUT,TG_GPU_GR_CTX_TIMEOUT,
+        const enum tg_gpu_gr_context_result expected[]={TG_GPU_GR_CTX_TIMEOUT,TG_GPU_GR_CTX_TIMEOUT,
             TG_GPU_GR_CTX_FECS_REJECTED,TG_GPU_GR_CTX_TIMEOUT,TG_GPU_GR_CTX_FECS_REJECTED,
             TG_GPU_GR_CTX_IMAGE,TG_GPU_GR_CTX_IMAGE,TG_GPU_GR_CTX_VISIBILITY,TG_GPU_GR_CTX_VISIBILITY};
         assert(run(&m,&net,&s)==expected[test] && s.stage<9);
@@ -350,7 +351,7 @@ int main(int argc,char **argv)
                m.regs[PRI_GPC_MASTER_CFG_A/4]==PRI_TIMEOUT_TARGET);
     }
     {
-        void *arena=aligned_alloc(4096,0x80000);assert(arena);memset(arena,0,0x80000);
+        void *arena=tg_aligned_alloc(4096,0x80000);assert(arena);memset(arena,0,0x80000);
         struct tg_gpu_gr_work work={m.work,0x90000000,TG_GPU_GR_WORK_BYTES};
         uint64_t *pt=(uint64_t *)((uint8_t *)arena+0x20000),pte;
         assert(tg_gpu_gr_context_prepare(arena,0x80000000,0x80000,&work));
@@ -375,7 +376,7 @@ int main(int argc,char **argv)
         assert(pt[(TG_GPU_GR_WORK_VA+TG_GPU_DRAW_OFFSET+4096)>>12]==pte);
         assert(tg_gpu_pte_4k(0x90000000,false,true,&pte)&&pt[TG_GPU_GR_WORK_VA>>12]==pte);
         assert(!pt[(TG_GPU_GR_WORK_VA+TG_GPU_GR_CHANNEL_WORK_BYTES)>>12]);
-        free(arena);
+        tg_aligned_free(arena);
     }
     if(argc==2) {
         FILE *f=fopen(argv[1],"rb");assert(f && !fseek(f,0,SEEK_END));long bytes=ftell(f);
@@ -388,7 +389,7 @@ int main(int argc,char **argv)
                m.regs[TEX_M_DBG2/4]==TEX_M_DBG2_NETB_VALUE);
         puts("External NETB graphics initialization streams: PASS (model only)");
     }
-    free(m.regs);free(m.inst);free(m.work);
+    free(m.regs);free(m.inst);tg_aligned_free(m.work);
     puts("PASS: GR golden-save order, helper loads, shader-output exception policy, mappings and failure rejection (model only)");
     return 0;
 }
