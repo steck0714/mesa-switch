@@ -394,7 +394,7 @@ if args.windows_tests:
                     str(args.out / "table_segment.obj"), str(args.out / "private_memory.obj"),
                     str(args.out / "root_table.obj"), str(args.out / "t210_mmu.obj"),
                     str(args.out / "paging_buffer.obj"), str(args.out / "paging_dma.obj"),
-                    str(args.out / "resources.obj"),
+                    str(args.out / "resources.obj"), str(args.out / "t210_dc.obj"),
                     str(sdk_lib)], check=True)
     nvdec_memory_test = args.out / "test_nvdec_memory_windows.obj"
     subprocess.run([args.clang_cl, *flags, "/clang:-funwind-tables", f"/Fo{nvdec_memory_test}", "--",
