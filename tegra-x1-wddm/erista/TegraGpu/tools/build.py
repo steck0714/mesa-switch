@@ -346,7 +346,7 @@ flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/kernel",
          *(["/DTG_ERISTA_NVDEC_COLD_POWER=1"] if args.erista_nvdec_cold_power else []),
          "/DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM2_6",
          *pa_defs,
-         *[f"/I{p}" for p in mesa_includes], *[f"/imsvc{p}" for p in includes]]
+         f"/I{root / 'windows'}", *[f"/I{p}" for p in mesa_includes], *[f"/imsvc{p}" for p in includes]]
 objects = []
 for source in [*core, power, clock, *nvdec_core, root / "platform/t210_nvdec.c",
                root / "windows/nvdec_backend.c", root / "windows/nvdec_adapter.c",
