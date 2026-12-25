@@ -339,7 +339,7 @@ print("D3DGPU_PHYSICAL_ADDRESS.Padding:", "present" if pa_defs else "absent (che
 flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/kernel",
          "/GS-", "/Gy", "/Zl", "/O2", "/W4", "/WX", "/std:c11",
          "/clang:-ffreestanding", "-Wno-microsoft-anon-tag", "-Wno-gnu-folding-constant", "-Wno-pragma-pack",
-         "-Wno-ignored-pragma-intrinsic", "-Wno-nonportable-include-path",
+         "-Wno-ignored-pragma-intrinsic", "-Wno-nonportable-include-path", "-Wno-sizeof-array-div",
          "/D_ARM64_", "/DARM64", "/D_WIN64", "/D_WIN32_WINNT=0x0A00",
          "/DNTDDI_VERSION=0x0A00000C", "/DNDEBUG",
          f"/DTG_GPU_RENDER_KHZ={args.render_gpu_khz}",
