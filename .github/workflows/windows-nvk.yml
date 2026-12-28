@@ -368,6 +368,31 @@ jobs:
         if: failure()
         run: bash .github/scripts/report.sh "tools" build.log
 
+  sign:
+    name: Sign all Windows outputs with one certificate
+    needs: [ icd, tgd3d, d3d10umd, kmd ]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          path: signed
+          pattern: '{nvk-windows-*,tgd3d-windows-*,d3d10umd-windows-*,kmd-windows-arm64}'
+      - name: Sign and make catalogs
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.SWOA_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.SWOA_PFX_PASSWORD }}
+        run: ./.github/scripts/sign-windows.ps1 -Root signed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-windows
+          path: signed/
+          if-no-files-found: error
+
   test:
     name: Run CPU tests (${{ matrix.arch }})
     needs: [ icd, tgd3d, d3d10umd, kmd ]
