@@ -116,6 +116,10 @@ subprocess.run([args.cc,"-std=c11","-O2","-Wall","-Wextra","-Werror",
                 str(root / "core/present_blit.c"),str(root / "tests/test_present_blit.c"),
                 "-o",str(present_test)],check=True)
 subprocess.run([str(present_test.resolve())],check=True)
+thermal_test = args.out / "test-thermal-policy"
+subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                str(root / "tests/test_thermal.c"), "-o", str(thermal_test)], check=True)
+subprocess.run([str(thermal_test.resolve())], check=True)
 power = root / "platform/t210_power.c"
 power_test = args.out / "test-t210-power"
 subprocess.run([args.cc, "-std=c11", "-D_CRT_SECURE_NO_WARNINGS", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -365,7 +369,7 @@ for source in [*core, power, clock, *nvdec_core, root / "platform/t210_nvdec.c",
                root / "windows/query.c", root / "windows/adapter.c",
                root / "windows/submit_ddi.c",root / "windows/present.c",root / "windows/command_snapshot.c",root / "windows/recovery.c",
                root / "windows/fault_isr.c",root / "windows/diagnostic_events.c",
-               root / "windows/platform_io.c",root / "windows/host1x_clock.c",root / "windows/dvfs.c",root / "windows/worker.c",
+               root / "windows/platform_io.c",root / "windows/host1x_clock.c",root / "windows/dvfs.c",root / "windows/worker.c",root / "windows/thermal.c",
                root / "windows/platform_adapter.c",root / "windows/gr_firmware_io.c",
                root / "windows/reset_backend.c",root / "windows/adapter_reset.c",
                root / "windows/startup_diagnostic.c"]:
