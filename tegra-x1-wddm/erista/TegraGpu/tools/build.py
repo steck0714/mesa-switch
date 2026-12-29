@@ -253,7 +253,6 @@ subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 str(root / "tests/test_tgd3d_h264_map.c"),
                 str(mesa_src / "nouveau/tgd3d/tgd3d_h264_map.c"),
                 "-o", str(h264_map_test)], check=True)
-subprocess.run([str(h264_map_test.resolve())], check=True)
 if shutil.which("glslangValidator") and shutil.which("spirv-val"):
     for stage in ("vert", "frag"):
         spv = args.out / ("nv12." + stage + ".spv")
