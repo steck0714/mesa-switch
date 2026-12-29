@@ -2,7 +2,7 @@ name: Build Windows drivers
 
 on:
   push:
-    branches: [ woa ]
+    branches: [ woa, woa-ruje ]
   workflow_dispatch:
 
 permissions:
