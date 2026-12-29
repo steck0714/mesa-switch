@@ -311,16 +311,17 @@ jobs:
           cp -R "$RUNNER_TEMP/erista-display/kit" dist/erista/display-and-probe
           cp -R "$RUNNER_TEMP/erista-render/kit" dist/erista/render-only
           # Same version line as the W4T-Windows-Drivers package (0.1.0.197 there on 2026-12-28), growing with each run,
-          # so that Windows treats this build as an update. Only the render INFs; the catalogs are made later (sign job).
+          # so that Windows treats this build as an update. Every GPU driver INF (render, display, probe); the catalogs
+          # are made later (sign job). (biblioklept)
           rev=$((200 + GITHUB_RUN_NUMBER))
-          for inf in dist/render-only/tegragpurender.inf dist/erista/render-only/tegragpurender.inf \
-                     dist/render-only/*/tegragpurender.inf dist/erista/render-only/*/tegragpurender.inf; do
-            [ -f "$inf" ] || continue
-            sed -i -E "s#^DriverVer=[^\r]*#DriverVer=$(date -u +%m/%d/%Y),0.1.0.$rev#" "$inf"
-            grep -H '^DriverVer=' "$inf"
-            stamped=1
-          done
-          [ "${stamped:-0}" = 1 ] || { echo "no render INF found to stamp" >&2; exit 1; }
+          today=$(date -u +%m/%d/%Y)
+          count=0
+          while IFS= read -r inf; do
+            sed -i -E "s#^DriverVer[ \t]*=[^\r]*#DriverVer=$today,0.1.0.$rev#" "$inf"
+            grep -H "^DriverVer=$today,0.1.0.$rev" "$inf" || { echo "not stamped: $inf" >&2; exit 1; }
+            count=$((count + 1))
+          done < <(find dist -name 'tegragpu*.inf' | sort)
+          [ "$count" -gt 0 ] || { echo "no GPU INF found to stamp" >&2; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: kmd-windows-arm64
