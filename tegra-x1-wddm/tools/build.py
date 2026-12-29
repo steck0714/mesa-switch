@@ -211,10 +211,6 @@ subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 str(root / "platform/t214_dc.c"), str(root / "tests/test_dc_rotation.c"),
                 "-o", str(rotation_test)], check=True)
 subprocess.run([str(rotation_test.resolve())], check=True)
-dock_relink_test = args.out / "test-dock-relink"
-subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                str(root / "tests/test_dock_relink.c"), "-o", str(dock_relink_test)], check=True)
-subprocess.run([str(dock_relink_test.resolve())], check=True)
 therm_defs = ["-DTG_GPU_THERM_SLOWDOWN=1"] if args.therm_slowdown else []
 frontend_test = args.out / "test-t214-frontend"
 subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",

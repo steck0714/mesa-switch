@@ -50,7 +50,7 @@ static HRESULT APIENTRY allocate(HANDLE device, D3DDDICB_ALLOCATE *a)
    auto layout = static_cast<const tg_gpu_primary_allocation_request *>(i->pPrivateDriverData);
    CHECK(layout->Format == D3DDDIFMT_A8R8G8B8 && layout->Rotation == expected_rotation &&
          layout->Width == expected_width && layout->Height == expected_height &&
-         layout->Pitch == expected_width * 4 && !layout->Reserved);
+         layout->Pitch == expected_width * 4 && !layout->ModeRotation);
    if (failure == 2) return E_OUTOFMEMORY;
    CHECK(!allocations++);
    i->hAllocation = failure == 5 ? 0 : 0x50;
