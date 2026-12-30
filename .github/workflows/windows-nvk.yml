@@ -393,6 +393,8 @@ jobs:
         with:
           path: signed
           pattern: '{nvk-windows-*,tgd3d-windows-*,d3d10umd-windows-*,kmd-windows-arm64}'
+      - name: Add the 3D display packages
+        run: python .github/scripts/add-3d.py --root signed
       - name: Sign and make catalogs
         shell: pwsh
         env:
