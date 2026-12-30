@@ -22,12 +22,12 @@ def edit_once(text, pattern, replacement):
 def enable_3d(inf, umd, label):
     text = inf.read_bytes().decode("utf-8")
     nl = "\r\n" if "\r\n" in text else "\n"
-    files = (umd, ICD, MANIFEST)
+    files = (*([umd] if umd else []), ICD, MANIFEST)
     text = edit_once(text, r"^tegragpuno3d\.dll=1(?=\r?$)",
                      lambda m: nl.join([m[0], *(f"{f}=1" for f in files)]))
     text = edit_once(text, r"^tegragpuno3d\.dll(?=\r?$)",
                      lambda m: nl.join([m[0], *files]))
-    d3d = rf'"%13%\{umd}"'
+    d3d = rf'"%13%\{umd}"' if umd else STUB
     text = edit_once(text, r"^HKR,,UserModeDriverName,[^\r\n]*",
                      lambda m: f"HKR,,UserModeDriverName,0x00010000,{STUB},{d3d},{d3d},{STUB}{nl}"
                                rf'HKR,,VulkanDriverName,0x00000000,"%13%\{MANIFEST}"')
@@ -36,9 +36,9 @@ def enable_3d(inf, umd, label):
 
 
 def assemble(root, stock, dest, artifact, umd, label):
-    sources = [root / artifact / umd,
-               root / "nvk-windows-arm64" / ICD,
-               root / "nvk-windows-arm64" / MANIFEST]
+    sources = [root / artifact / umd] if umd else []
+    sources += [root / "nvk-windows-arm64" / ICD,
+                root / "nvk-windows-arm64" / MANIFEST]
     for source in sources:
         if not source.is_file():
             raise SystemExit(f"missing {source}")
@@ -57,8 +57,13 @@ def main():
     root = args.root
     kmd = root / "kmd-windows-arm64"
     if args.erista_package:
-        _, artifact, umd, label = VARIANTS[0]
-        assemble(root, kmd / "tegragpurender", args.erista_package, artifact, umd, label)
+        out = args.erista_package
+        for folder, artifact, umd, label in (("nvk", None, None, "NVK"),
+                                             ("d3d10", *VARIANTS[1][1:]),
+                                             ("tgd3d", *VARIANTS[0][1:])):
+            assemble(root, kmd / "tegragpurender", out / folder, artifact, umd, label)
+        script = Path(__file__).with_name("erista-install.cmd").read_text().splitlines()
+        (out / "install.cmd").write_bytes(("\r\n".join(script) + "\r\n").encode("utf-8"))
         return
     for folder, artifact, umd, label in VARIANTS:
         for base in (kmd, kmd / "erista"):

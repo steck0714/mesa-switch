@@ -213,6 +213,52 @@ jobs:
         if: failure()
         run: bash .github/scripts/report.sh "tgd3d ${{ matrix.arch }}" build.log
 
+  d3d10umd:
+    name: d3d10umd NVK and Zink (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ arm64 ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config flex bison glslang-tools spirv-tools \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclang-common-18-dev \
+            libclc-18-dev llvm-spirv-18 libllvmspirvlib-18-dev \
+            libelf-dev libexpat1-dev libzstd-dev zlib1g-dev libdrm-dev \
+            python3-mako python3-yaml python3-packaging
+          pipx install --force meson
+      - name: Build host tools
+        run: bash .github/scripts/build-host-tools.sh
+      - name: Install LLVM-MinGW
+        run: bash .github/scripts/install-llvm-mingw.sh
+      - name: Fetch SDK and WDK headers from NuGet
+        run: |
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.sdk.cpp sdk SDK_INCLUDE
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.wdk.x64 wdk WDK_INCLUDE
+      - name: Build
+        run: |
+          set -o pipefail
+          bash .github/scripts/cross-file.sh "${{ matrix.arch }}" | grep -v -e '^rust' -e '^bindgen' > cross.ini
+          python3 tegra-x1-wddm/tools/build_umd.py --out "$RUNNER_TEMP/umd" --cross-file cross.ini \
+            --sdk-include "$SDK_INCLUDE" --wdk-include "$WDK_INCLUDE" 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: d3d10umd-windows-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/umd/*.dll
+            ${{ runner.temp }}/umd/*.exe
+            ${{ runner.temp }}/umd/manifest.json
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: bash .github/scripts/report.sh "d3d10umd ${{ matrix.arch }}" build.log
+
   kmd:
     name: Erista display kernel driver (ARM64)
     runs-on: ubuntu-24.04
@@ -262,7 +308,7 @@ jobs:
 
   package:
     name: Erista 3D driver package
-    needs: [ icd, tgd3d, kmd ]
+    needs: [ icd, tgd3d, d3d10umd, kmd ]
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -273,7 +319,7 @@ jobs:
         with:
           path: in
       - name: Assemble
-        run: python .github/scripts/add-3d.py --root in --erista-package out/tegragpurender
+        run: python .github/scripts/add-3d.py --root in --erista-package out
       - name: Sign and make catalog
         shell: pwsh
         env:
