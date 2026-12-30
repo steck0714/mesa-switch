@@ -243,7 +243,7 @@ jobs:
         run: |
           set -o pipefail
           python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py --mesa . --wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE \
-            --without-firmware --display --native-test-version 161 --out "$RUNNER_TEMP/erista-display" 2>&1 | tee build.log
+            --display --native-test-version 161 --out "$RUNNER_TEMP/erista-display" 2>&1 | tee build.log
       - name: Collect
         run: |
           mkdir -p dist
