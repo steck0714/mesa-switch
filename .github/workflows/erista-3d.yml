@@ -1,0 +1,287 @@
+name: Erista 3D driver only
+
+on:
+  push:
+    branches: [ woa ]
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'tegra-x1-wddm/**'
+      - '.github/scripts/**'
+      - '.github/workflows/erista-3d.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLVM_MINGW: llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64
+  LLVM_MINGW_TAG: '20261215'
+
+jobs:
+  kmt:
+    name: KMT bridge (Windows SDK)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        shell: pwsh
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory |
+            Where-Object { Test-Path "$($_.FullName)\shared\d3dkmthk.h" } |
+            Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          if (-not $sdk) { throw 'No Windows SDK with d3dkmthk.h' }
+          $win = 'src/nouveau/vulkan/nvkmd/windows'
+          $targets = @{
+            arm64 = @('--target=aarch64-pc-windows-msvc', '/D_ARM64_')
+            x64 = @('--target=x86_64-pc-windows-msvc', '/D_AMD64_')
+            x86 = @('--target=i686-pc-windows-msvc', '/D_X86_')
+          }
+          foreach ($arch in $targets.Keys) {
+            New-Item -ItemType Directory -Force "out/$arch" | Out-Null
+            $flags = $targets[$arch] + @('/c', '/std:c11', '/W4', '/WX', '-Wno-nonportable-include-path',
+              '/D_CRT_SECURE_NO_WARNINGS', "/imsvc$($sdk.FullName)\um", "/imsvc$($sdk.FullName)\shared")
+            $units = @(
+              @('kmt-sdk', 'test-kmt-sdk.c', @()),
+              @('kmt-native', 'kmt_native.c', @('/O2', '/Gy', '/GS-', '/Zl')),
+              @('test-kmt-shared', 'test-kmt-shared.c', @('/O2', '/GS-', '/Zl')),
+              @('test-kmt-sync', 'test-kmt-sync.c', @('/O2', '/GS-', '/Zl')),
+              @('test-kmt-displayable', 'test-kmt-displayable.c', @('/O2', '/GS-', '/Zl')),
+              @('test-kmt-memory', 'test-kmt-memory.c', @('/O2', '/GS-', '/Zl')))
+            foreach ($unit in $units) {
+              $extra = $unit[2]
+              $log = & clang-cl @flags @extra "/Foout/$arch/$($unit[0]).obj" -- "$win/$($unit[1])" 2>&1 | Out-String
+              Write-Host $log
+              if ($LASTEXITCODE) {
+                $text = ($log -split "`r?`n" | Select-String 'error' | Select-Object -First 20) -join '%0A'
+                Write-Host "::error title=clang-cl $arch $($unit[1])::$text"
+                exit 1
+              }
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmt-objects
+          path: out/
+          if-no-files-found: error
+
+  icd:
+    name: NVK ICD (${{ matrix.arch }})
+    needs: kmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ arm64 ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kmt-objects
+          path: ${{ runner.temp }}/kmt
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config flex bison glslang-tools spirv-tools \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclang-common-18-dev \
+            libclc-18-dev llvm-spirv-18 libllvmspirvlib-18-dev \
+            libelf-dev libexpat1-dev libzstd-dev zlib1g-dev libdrm-dev \
+            python3-mako python3-yaml python3-packaging
+          pipx install --force meson
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 libclang1-22 libclang-common-22-dev
+      - name: Install Rust tools
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --target aarch64-pc-windows-gnullvm,x86_64-pc-windows-gnullvm,i686-pc-windows-gnullvm
+          rustup default stable
+          cargo install --locked bindgen-cli cbindgen
+      - name: Install LLVM-MinGW
+        run: bash .github/scripts/install-llvm-mingw.sh
+      - name: Build host tools
+        run: bash .github/scripts/build-host-tools.sh
+      - name: Build
+        env:
+          LIBCLANG_PATH: /usr/lib/llvm-22/lib
+          CLANG_PATH: /usr/lib/llvm-22/bin/clang
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -o pipefail
+          {
+            obj="$RUNNER_TEMP/kmt/$ARCH"
+            bash .github/scripts/cross-file.sh "$ARCH" > cross.ini
+            meson setup build-cross --cross-file cross.ini --buildtype=release \
+              -Dplatforms=windows -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dtgd3d=disabled \
+              -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled \
+              -Dopengl=false -Dllvm=disabled -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled \
+              -Dshader-cache=enabled -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled \
+              -Dbuild-tests=true -Dmesa-clc=system -Dprecomp-compiler=system \
+              -Dnvk-build-id="$GITHUB_SHA" -Dnvk-windows-kmt-object="$obj/kmt-native.obj"
+            controls="test-nvk-win32-sync test-nvk-win32-owner test-nvk-win32-written test-nvk-mem-registry test-nvk-win-memory-index test-nvk-native-payload"
+            targets=src/nouveau/vulkan/libvulkan_nouveau.dll
+            for t in $controls; do targets="$targets src/nouveau/vulkan/$t.exe"; done
+            ninja -C build-cross $targets
+
+            mkdir -p dist
+            cp build-cross/src/nouveau/vulkan/libvulkan_nouveau.dll dist/
+            for t in $controls; do cp "build-cross/src/nouveau/vulkan/$t.exe" dist/; done
+
+            case "$ARCH" in arm64) t=aarch64 ;; x64) t=x86_64 ;; x86) t=i686 ;; esac
+            cc="$TC/bin/$t-w64-mingw32-clang"
+            win=src/nouveau/vulkan/nvkmd/windows
+            flags="-std=c11 -O2 -Wall -Wextra -Werror"
+            $cc $flags -Iinclude -Isrc/vulkan/util $win/test-win32-image-flags.c -o dist/test-win32-image-flags.exe
+            $cc "$obj/test-kmt-shared.obj" "$obj/kmt-native.obj" -Wl,--gc-sections -lgdi32 -o dist/test-kmt-shared.exe
+            $cc "$obj/test-kmt-sync.obj" "$obj/kmt-native.obj" -Wl,--gc-sections -lgdi32 -ladvapi32 -o dist/test-kmt-sync.exe
+            $cc "$obj/test-kmt-displayable.obj" "$obj/kmt-native.obj" -Wl,--gc-sections -lgdi32 -o dist/test-kmt-displayable.exe
+            $cc "$obj/test-kmt-memory.obj" "$obj/kmt-native.obj" -Wl,--gc-sections -lgdi32 -o dist/test-kmt-memory.exe
+            $cc $flags $win/check-shared.c $win/kmt.c "$obj/kmt-native.obj" -lgdi32 -o dist/nvk-windows-shared-check.exe
+            $cc $flags $win/check-memory.c $win/kmt.c "$obj/kmt-native.obj" -lgdi32 -o dist/nvk-windows-memory-check.exe
+            $cc $flags -Iinclude $win/check-vulkan-shared.c $win/kmt.c -o dist/nvk-windows-vulkan-shared-check.exe
+            for pair in check:nvk-windows-check test-kmt:test-kmt nvdec_check:nvdec-resource-query; do
+              $cc $flags -Iinclude -I$win $win/${pair%:*}.c $win/kmt.c -o dist/${pair#*:}.exe
+            done
+            $cc $flags -static src/vulkan/wsi/tests/win32_pacing.c -o dist/test-win32-pacing.exe
+            $cc $flags -Isrc -Isrc/nouveau/headers -Isrc/nouveau/headers/nvidia/classes $win/test-exec-transport.c -o dist/test-exec-transport.exe
+
+            manifest=nvk_windows_icd.json
+            [ "$ARCH" = x86 ] && manifest=nvk_windows_icd.x86.json
+            printf '%s\n' '{"file_format_version": "1.0.0", "ICD": {"library_path": ".\\libvulkan_nouveau.dll", "api_version": "1.4.0"}}' > "dist/$manifest"
+            "$TC/bin/llvm-readobj" --coff-exports dist/libvulkan_nouveau.dll | grep -q vk_icdGetInstanceProcAddr
+          } 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nvk-windows-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: bash .github/scripts/report.sh "NVK ${{ matrix.arch }}" build.log
+
+  tgd3d:
+    name: tgd3d (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ arm64 ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config flex bison glslang-tools python3-mako python3-yaml python3-packaging
+          pipx install --force meson
+      - name: Install LLVM-MinGW
+        run: bash .github/scripts/install-llvm-mingw.sh
+      - name: Fetch SDK and WDK headers from NuGet
+        run: |
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.sdk.cpp sdk SDK_INCLUDE
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.wdk.x64 wdk WDK_INCLUDE
+      - name: Build
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -o pipefail
+          {
+            bash .github/scripts/cross-file.sh "$ARCH" | grep -v -e '^rust' -e '^bindgen' -e '^cpp_link_args' -e '^\[built-in' > "$RUNNER_TEMP/tgd3d.ini"
+            meson subprojects download dxbc-spirv
+            python3 tegra-x1-wddm/tools/build_tgd3d.py --out "$RUNNER_TEMP/tgd3d" \
+              --work-dir "$RUNNER_TEMP/tgd3d-work" --cross-file "$RUNNER_TEMP/tgd3d.ini" \
+              --sdk-include "$SDK_INCLUDE" --wdk-include "$WDK_INCLUDE"
+          } 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tgd3d-windows-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/tgd3d/*.dll
+            ${{ runner.temp }}/tgd3d/*.exe
+            ${{ runner.temp }}/tgd3d/manifest.json
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: bash .github/scripts/report.sh "tgd3d ${{ matrix.arch }}" build.log
+
+  kmd:
+    name: Erista display kernel driver (ARM64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Install host packages
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 clang-tools-22 libclang-rt-22-dev lld-22 llvm-22 glslang-tools spirv-tools dosfstools
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - name: Fetch SDK and WDK from NuGet
+        run: |
+          for name in sdk wdk; do
+            truncate -s 8G "$RUNNER_TEMP/$name.img"
+            mkfs.vfat -F 32 "$RUNNER_TEMP/$name.img"
+            mkdir "$RUNNER_TEMP/$name"
+            sudo mount -o "loop,uid=$(id -u),gid=$(id -g),utf8" "$RUNNER_TEMP/$name.img" "$RUNNER_TEMP/$name"
+          done
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.sdk.cpp sdk SDK_INCLUDE
+          bash .github/scripts/fetch-nuget.sh microsoft.windows.wdk.arm64 wdk WDK_INCLUDE
+      - name: Build
+        run: |
+          set -o pipefail
+          python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py --mesa . --wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE \
+            --without-firmware --display --native-test-version 161 --out "$RUNNER_TEMP/erista-display" 2>&1 | tee build.log
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp -R "$RUNNER_TEMP/erista-display/kit/tegragpurender" dist/
+          rev=$((1000 + GITHUB_RUN_NUMBER))
+          sed -i -E "s#^DriverVer[ \t]*=[^\r]*#DriverVer=$(date -u +%m/%d/%Y),0.1.0.$rev#" dist/tegragpurender/tegragpurender.inf
+          grep "^DriverVer=.*,0.1.0.$rev" dist/tegragpurender/tegragpurender.inf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmd-windows-arm64
+          path: dist/
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: bash .github/scripts/report.sh "KMD" build.log
+
+  package:
+    name: Erista 3D driver package
+    needs: [ icd, tgd3d, kmd ]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          path: in
+      - name: Assemble
+        run: python .github/scripts/add-3d.py --root in --erista-package out/tegragpurender
+      - name: Sign and make catalog
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.SWOA_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.SWOA_PFX_PASSWORD }}
+        run: ./.github/scripts/sign-windows.ps1 -Root out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: erista-3d
+          path: out/
+          if-no-files-found: error

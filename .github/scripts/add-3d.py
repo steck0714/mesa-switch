@@ -35,25 +35,35 @@ def enable_3d(inf, umd, label):
     inf.write_bytes(text.encode("utf-8"))
 
 
+def assemble(root, stock, dest, artifact, umd, label):
+    sources = [root / artifact / umd,
+               root / "nvk-windows-arm64" / ICD,
+               root / "nvk-windows-arm64" / MANIFEST]
+    for source in sources:
+        if not source.is_file():
+            raise SystemExit(f"missing {source}")
+    shutil.copytree(stock, dest)
+    for source in sources:
+        shutil.copyfile(source, dest / source.name)
+    enable_3d(dest / "tegragpurender.inf", umd, label)
+    print(f"{label} package: {dest}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
-    root = parser.parse_args().root
+    parser.add_argument("--erista-package", type=Path)
+    args = parser.parse_args()
+    root = args.root
     kmd = root / "kmd-windows-arm64"
+    if args.erista_package:
+        _, artifact, umd, label = VARIANTS[0]
+        assemble(root, kmd / "tegragpurender", args.erista_package, artifact, umd, label)
+        return
     for folder, artifact, umd, label in VARIANTS:
-        sources = [root / artifact / umd,
-                   root / "nvk-windows-arm64" / ICD,
-                   root / "nvk-windows-arm64" / MANIFEST]
-        for source in sources:
-            if not source.is_file():
-                raise SystemExit(f"missing {source}")
         for base in (kmd, kmd / "erista"):
-            dest = base / folder / "tegragpurender"
-            shutil.copytree(base / "display-and-probe" / "tegragpurender", dest)
-            for source in sources:
-                shutil.copyfile(source, dest / source.name)
-            enable_3d(dest / "tegragpurender.inf", umd, label)
-            print(f"{label} package: {dest}")
+            assemble(root, base / "display-and-probe" / "tegragpurender",
+                     base / folder / "tegragpurender", artifact, umd, label)
 
 
 if __name__ == "__main__":
