@@ -259,6 +259,73 @@ jobs:
         if: failure()
         run: bash .github/scripts/report.sh "d3d10umd ${{ matrix.arch }}" build.log
 
+  opengl:
+    name: OpenGL (Zink) and draw test (arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: steck0714/W4T-Windows-Drivers
+          ref: 2f3055b
+          path: w4t
+          sparse-checkout: drivers/t210-icosa/drivers/SwitchGpu/vktest
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config flex bison glslang-tools python3-mako python3-yaml python3-packaging
+          pipx install --force meson
+      - name: Install LLVM-MinGW
+        run: bash .github/scripts/install-llvm-mingw.sh
+      - name: Build
+        run: |
+          set -o pipefail
+          {
+            bash .github/scripts/cross-file.sh arm64 | grep -v -e '^rust' -e '^bindgen' > cross.ini
+            meson setup build-gl --cross-file cross.ini --buildtype=release \
+              -Dplatforms=windows -Dvulkan-drivers= -Dgallium-drivers=zink,softpipe -Dtgd3d=disabled -Dopengl=true \
+              -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled \
+              -Dllvm=disabled -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled \
+              -Dshader-cache=disabled -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled -Dbuild-tests=false \
+              -Dc_link_args=-static
+            ninja -C build-gl src/gallium/targets/libgl-gdi/opengl32.dll src/gallium/targets/wgl/libgallium_wgl.dll
+            mkdir dist
+            cp build-gl/src/gallium/targets/libgl-gdi/opengl32.dll build-gl/src/gallium/targets/wgl/libgallium_wgl.dll dist/
+            bash .github/scripts/build-vk-loader.sh dist
+            "$TC/bin/aarch64-w64-mingw32-clang" -O2 -Wall -static -o dist/glza.exe \
+              w4t/drivers/t210-icosa/drivers/SwitchGpu/vktest/glza.c -lopengl32 -lgdi32 -luser32
+            sed 's/$/\r/' .github/scripts/erista-draw-test.cmd > dist/draw-test.cmd
+          } 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opengl-windows-arm64
+          path: dist/
+          if-no-files-found: error
+      - name: Report errors
+        if: failure()
+        run: bash .github/scripts/report.sh "OpenGL arm64" build.log
+
+  opengl-check:
+    name: OpenGL load and draw on Windows ARM64 (software)
+    needs: opengl
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: opengl-windows-arm64
+      - name: Draw with softpipe and read the pixels back
+        shell: pwsh
+        run: |
+          [System.Runtime.InteropServices.NativeLibrary]::Load("$PWD\vulkan-1.dll") | Out-Null
+          $env:GALLIUM_DRIVER = 'softpipe'
+          $log = & .\glza.exe | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $log
+          if ($code -ne 0 -or $log -notmatch 'GLZ RESULT PASS' -or $log -notmatch 'softpipe') { throw "draw test failed ($code)" }
+
   kmd:
     name: Erista display kernel driver (ARM64)
     runs-on: ubuntu-24.04
@@ -308,7 +375,7 @@ jobs:
 
   package:
     name: Erista 3D driver package
-    needs: [ icd, tgd3d, d3d10umd, kmd ]
+    needs: [ icd, tgd3d, d3d10umd, kmd, opengl-check ]
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -320,6 +387,9 @@ jobs:
           path: in
       - name: Assemble
         run: python .github/scripts/add-3d.py --root in --erista-package out
+      - name: Add OpenGL
+        shell: bash
+        run: cp -r in/opengl-windows-arm64 out/opengl
       - name: Sign and make catalog
         shell: pwsh
         env:
