@@ -80,6 +80,9 @@ shallow = subprocess.run(["git", "-C", str(args.mesa), "rev-parse", "--is-shallo
 if mesa_base.returncode != 0 and not (shallow and (args.mesa / "src/nouveau/vulkan/nvk_mme_slots.h").is_file()):
     # A depth-1 CI checkout cannot answer the ancestry question; there the NVK header the core needs must be present.
     parser.error(f"Mesa must contain the tested mesa-switch base {MESA_REVISION}")
+shared_mme = root.parents[1] / "core/nvk_mme_programs.h"
+if shared_mme.is_file() and shared_mme.read_bytes() != (root / "core/nvk_mme_programs.h").read_bytes():
+    parser.error(f"core/nvk_mme_programs.h differs from {shared_mme}; copy the regenerated header")
 args.out.mkdir(parents=True, exist_ok=True)
 mesa_src = args.mesa / "src"
 mesa_includes = [mesa_src, mesa_src / "nouveau",  # "../../src/nouveau/nvdec/..." in windows/ resolves from here
