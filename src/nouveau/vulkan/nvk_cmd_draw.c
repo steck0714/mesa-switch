@@ -172,6 +172,14 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
 
 #ifdef _WIN32
    P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_TRACK_WITH_FILTER);
+   for (uint32_t i = 0; i < NVK_MME_NUM_SCRATCH; i++) {
+      if (i == NVK_MME_SCRATCH_CB0_ADDR_HI ||
+          i == NVK_MME_SCRATCH_CB0_ADDR_LO ||
+          i == NVK_MME_SCRATCH_ZERO_ADDR_HI ||
+          i == NVK_MME_SCRATCH_ZERO_ADDR_LO)
+         continue;
+      P_IMMD(p, NV9097, SET_MME_SHADOW_SCRATCH(i), 0);
+   }
 #endif
 
    if (!nvk_push_mme_programs(p, &pdev->info, !DETECT_OS_WINDOWS))
