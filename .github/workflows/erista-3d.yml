@@ -408,3 +408,20 @@ jobs:
           name: erista-3d
           path: out/
           if-no-files-found: error
+
+  package-check:
+    name: Every packaged DLL loads on Windows ARM64
+    needs: package
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: erista-3d
+          path: erista-3d
+      - name: Load
+        shell: pwsh
+        run: ./.github/scripts/erista-load-check.ps1 -Root erista-3d

@@ -21,6 +21,8 @@ function Note($title, [scriptblock]$what) {
 }
 Note "not confirmed, $(Get-Date -Format s)" { }
 Note 'device' { Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -like 'ACPI\SWOA0F02*' } | Format-List Name, Status, ConfigManagerErrorCode }
+Note 'firmware' { Get-ChildItem "$env:SystemRoot\System32\drivers\TegraGpu" | Format-Table Name, Length }
+Note 'dwm modules' { Get-Process dwm | ForEach-Object { "pid $($_.Id), started $($_.StartTime)"; $_.Modules | Where-Object { $_.ModuleName -match 'tegra|vulkan|gallium|warp|d3d1' } | Format-Table ModuleName, FileName } }
 Note 'driver status' { Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\tegragpurender\Parameters' | Format-List }
 Note 'dwm and crashes' { Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Desktop Window Manager', 'Application Error', 'Windows Error Reporting' } -MaxEvents 30 | Format-List TimeCreated, ProviderName, Id, Message }
 Note 'display events' { Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Display', 'Microsoft-Windows-DxgKrnl' } -MaxEvents 20 | Format-List TimeCreated, ProviderName, Id, Message }
