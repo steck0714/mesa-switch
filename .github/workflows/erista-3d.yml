@@ -406,10 +406,23 @@ jobs:
           PFX_B64: ${{ secrets.SWOA_PFX_BASE64 }}
           PFX_PASS: ${{ secrets.SWOA_PFX_PASSWORD }}
         run: ./.github/scripts/sign-windows.ps1 -Root out
+      - name: Split into install and extras
+        shell: bash
+        run: |
+          mkdir -p split/install/opengl
+          cp -r out/all out/install.cmd out/guard.ps1 out/confirm.cmd out/SwitchWOA-Test.cer split/install/
+          cp out/opengl/vulkan-1.dll split/install/opengl/
+          cp -r out split/extras
+          rm -rf split/extras/all
       - uses: actions/upload-artifact@v4
         with:
           name: erista-3d
-          path: out/
+          path: split/install/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: erista-3d-extras
+          path: split/extras/
           if-no-files-found: error
 
   package-check:
@@ -423,7 +436,8 @@ jobs:
           sparse-checkout: .github/scripts
       - uses: actions/download-artifact@v4
         with:
-          name: erista-3d
+          pattern: erista-3d*
+          merge-multiple: true
           path: erista-3d
       - name: Load
         shell: pwsh
