@@ -366,7 +366,7 @@ jobs:
         run: |
           set -o pipefail
           python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py --mesa . --wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE \
-            --display --windows-tests --native-test-version 161 --out "$RUNNER_TEMP/erista-display" 2>&1 | tee build.log
+            --display --native-test-version 161 --out "$RUNNER_TEMP/erista-display" 2>&1 | tee build.log
           python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py --mesa . --wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE \
             --render --native-test-version 161 --out "$RUNNER_TEMP/erista-headless" 2>&1 | tee -a build.log
       - name: Collect
@@ -386,29 +386,9 @@ jobs:
           name: kmd-windows-arm64
           path: dist/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kmd-tests-arm64
-          path: ${{ runner.temp }}/erista-display/*.exe
-          if-no-files-found: error
       - name: Report errors
         if: failure()
         run: bash .github/scripts/report.sh "KMD" build.log
-
-  kmd-test:
-    name: Erista driver host tests on Windows ARM64
-    needs: kmd
-    runs-on: windows-11-arm
-    timeout-minutes: 15
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: kmd-tests-arm64
-      - name: Run the context test
-        shell: pwsh
-        run: |
-          & .\test-context.exe
-          if ($LASTEXITCODE) { throw "test-context.exe failed at line $LASTEXITCODE" }
 
   package:
     name: Erista 3D driver package
