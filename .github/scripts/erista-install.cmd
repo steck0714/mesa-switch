@@ -10,8 +10,15 @@ certutil -addstore -f TrustedPublisher "%~dp0SwitchWOA-Test.cer" || exit /b 1
 reg query HKLM\SYSTEM\CurrentControlSet\Control /v SystemStartOptions | findstr /i TESTSIGNING >nul || bcdedit /set testsigning on || (echo Test signing is off. Turn it on in the BCD from another PC. Nothing was installed. & exit /b 1)
 set NEEDLOADER=
 if /i "%~1"=="d3d10" set NEEDLOADER=1
-if /i "%~1"=="all" set NEEDLOADER=1
 if defined NEEDLOADER if not exist "%SystemRoot%\System32\vulkan-1.dll" (copy "%~dp0opengl\vulkan-1.dll" "%SystemRoot%\System32\" || exit /b 1)
+if /i not "%~1"=="all" goto :loaderdone
+set OURS=
+if not exist "%SystemRoot%\System32\vulkan-1.dll" set OURS=1
+if not defined OURS powershell -NoProfile -Command "if ((Get-AuthenticodeSignature '%SystemRoot%\System32\vulkan-1.dll').SignerCertificate.Subject -like '*SwitchWOA*') { exit 0 } exit 1" && set OURS=1
+if defined OURS for %%F in (vulkan-1.dll vulkan-1_a64.dll vulkan-1_x64.dll) do copy /y "%~dp0loader\%%F" "%SystemRoot%\System32\" || exit /b 1
+if not defined OURS echo Another vulkan-1.dll is in System32 and was kept. x64 apps need it to load in x64 processes.
+if not exist "%SystemRoot%\SysWOW64\vulkan-1.dll" (copy "%~dp0loader\vulkan-1_x86.dll" "%SystemRoot%\SysWOW64\vulkan-1.dll" || exit /b 1)
+:loaderdone
 reg delete HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\AllowNativeBoot /f >nul 2>&1
 schtasks /delete /tn TegraGpuGuard /f >nul 2>&1
 powershell -NoProfile -Command "Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -like '*\tegragpurender.inf' } | ForEach-Object { pnputil /delete-driver $_.Driver /uninstall /force }"

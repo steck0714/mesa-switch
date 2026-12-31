@@ -1,14 +1,23 @@
-param([Parameter(Mandatory)][string]$Root)
+param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Probe)
 $ErrorActionPreference = 'Stop'
-Add-Type -Namespace Win32 -Name Loader -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr LoadLibraryEx(string name, IntPtr file, uint flags);'
 if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw "not an ARM64 process: $env:PROCESSOR_ARCHITECTURE" }
-$failed = @()
+$Root = (Resolve-Path $Root).Path
 $dlls = @(Get-ChildItem $Root -Recurse -Filter *.dll)
 if (-not $dlls) { throw "no DLL under $Root" }
+$groups = @{ arm64 = @(); x64 = @(); x86 = @() }
 foreach ($dll in $dlls) {
-  $handle = [Win32.Loader]::LoadLibraryEx($dll.FullName, [IntPtr]::Zero, 0x1100)
-  $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  $name = $dll.FullName.Substring((Resolve-Path $Root).Path.Length + 1)
-  if ($handle -eq [IntPtr]::Zero) { Write-Host "FAIL $name (error $code)"; $failed += $name } else { Write-Host "ok   $name" }
+  if ($dll.BaseName.EndsWith('_x64')) { $groups.x64 += $dll.FullName }
+  elseif ($dll.BaseName.EndsWith('_x86')) { $groups.x86 += $dll.FullName }
+  else {
+    $groups.arm64 += $dll.FullName
+    if (Test-Path (Join-Path $dll.DirectoryName "$($dll.BaseName)_a64.dll")) { $groups.x64 += $dll.FullName }
+  }
 }
-if ($failed) { throw "these DLLs do not load: $($failed -join ', ')" }
+$failed = @()
+foreach ($arch in $groups.Keys) {
+  if (-not $groups[$arch]) { throw "nothing to load for $arch" }
+  Write-Host "== $arch process"
+  & (Join-Path $Probe "load-$arch.exe") @($groups[$arch])
+  if ($LASTEXITCODE) { $failed += $arch }
+}
+if ($failed) { throw "DLLs do not load in these processes: $($failed -join ', ')" }

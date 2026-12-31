@@ -3101,13 +3101,20 @@ static __declspec(noinline) VOID TestAdapterTerminalShutdown(const DXGKRNL_INTER
         CHECK(TgGpuArmFaultIsr(&a.Engine.FaultIsr,&a.Engine.Dxgk,
               restart_gpu_regs,shutdown_lic_regs)==STATUS_SUCCESS);
         CHECK(TgGpuStartWorker(&a.Worker,&a.Queue,&a.Hardware)==STATUS_SUCCESS);
-        /* Native adapters retain the old recoverable-transition rejection. */
-        const POWER_ACTION recoverable[]={PowerActionSleep,PowerActionHibernate,PowerActionNone};
-        for(UINT i=0;i<RTL_NUMBER_OF(recoverable);++i)
+        /* Hibernation loses the GPU state, which the native path cannot restore. */
+        CHECK(TgGpuSetAdapterPowerState(&a,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,
+              PowerActionHibernate)==STATUS_NOT_SUPPORTED && a.State==TgGpuAdapterReady &&
+              !a.Quiesced && !a.Queue.Paused);
+        /* Modern standby only stops admission: rails, ISR and worker stay up. */
+        const POWER_ACTION standby[]={PowerActionSleep,PowerActionNone};
+        for(UINT i=0;i<RTL_NUMBER_OF(standby);++i) {
             CHECK(TgGpuSetAdapterPowerState(&a,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,
-                  recoverable[i])==STATUS_NOT_SUPPORTED && a.State==TgGpuAdapterReady &&
-                  !a.ShutdownFinal && a.Engine.FaultIsr.Armed==1 && a.Worker.Thread &&
-                  !restart_fixture.releases);
+                  standby[i])==STATUS_SUCCESS && a.Quiesced && a.Queue.Paused &&
+                  a.State==TgGpuAdapterReady && !a.ShutdownFinal &&
+                  a.Engine.FaultIsr.Armed==1 && a.Worker.Thread && !restart_fixture.releases);
+            CHECK(TgGpuSetAdapterPowerState(&a,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,
+                  PowerActionNone)==STATUS_SUCCESS && !a.Quiesced && !a.Queue.Paused);
+        }
         if(scenario==3)restart_fixture.release_status=STATUS_IO_DEVICE_ERROR;
         if(scenario==4) {
             KIRQL old;

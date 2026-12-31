@@ -128,7 +128,11 @@ HMODULE load_driver(PFN_vkGetInstanceProcAddr *gipa, bool *nvk)
       return nullptr;
    while (length && path[length - 1] != L'\\' && path[length - 1] != L'/')
       length--;
+#if defined(__i386__) || defined(_M_IX86)
+   static const wchar_t name[] = L"libvulkan_nouveau_x86.dll";
+#else
    static const wchar_t name[] = L"libvulkan_nouveau.dll";
+#endif
    memcpy(path + length, name, sizeof(name));
    HMODULE module = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
    if (!module)

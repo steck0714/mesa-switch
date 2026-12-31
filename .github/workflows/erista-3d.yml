@@ -78,7 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [ arm64 ]
+        arch: [ arm64, x64, x86 ]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -174,7 +174,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [ arm64 ]
+        arch: [ arm64, x64, x86 ]
     steps:
       - uses: actions/checkout@v4
       - name: Install host packages
@@ -260,9 +260,13 @@ jobs:
         run: bash .github/scripts/report.sh "d3d10umd ${{ matrix.arch }}" build.log
 
   opengl:
-    name: OpenGL (Zink) and draw test (arm64)
+    name: OpenGL (Zink) and draw test (${{ matrix.arch }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ arm64, x64, x86 ]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -280,10 +284,12 @@ jobs:
       - name: Install LLVM-MinGW
         run: bash .github/scripts/install-llvm-mingw.sh
       - name: Build
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -o pipefail
           {
-            bash .github/scripts/cross-file.sh arm64 | grep -v -e '^rust' -e '^bindgen' > cross.ini
+            bash .github/scripts/cross-file.sh "$ARCH" | grep -v -e '^rust' -e '^bindgen' > cross.ini
             meson setup build-gl --cross-file cross.ini --buildtype=release \
               -Dplatforms=windows -Dvulkan-drivers= -Dgallium-drivers=zink,softpipe -Dtgd3d=disabled -Dopengl=true \
               -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled \
@@ -293,33 +299,37 @@ jobs:
             ninja -C build-gl src/gallium/targets/libgl-gdi/opengl32.dll src/gallium/targets/wgl/libgallium_wgl.dll
             mkdir dist
             cp build-gl/src/gallium/targets/libgl-gdi/opengl32.dll build-gl/src/gallium/targets/wgl/libgallium_wgl.dll dist/
-            bash .github/scripts/build-vk-loader.sh dist
-            "$TC/bin/aarch64-w64-mingw32-clang" -O2 -Wall -static -o dist/glza.exe \
+            bash .github/scripts/build-vk-loader.sh dist "$ARCH"
+            case "$ARCH" in arm64) t=aarch64 ;; x64) t=x86_64 ;; x86) t=i686 ;; esac
+            "$TC/bin/$t-w64-mingw32-clang" -O2 -Wall -static -o dist/glza.exe \
               w4t/drivers/t210-icosa/drivers/SwitchGpu/vktest/glza.c -lopengl32 -lgdi32 -luser32
             sed 's/$/\r/' .github/scripts/erista-draw-test.cmd > dist/draw-test.cmd
           } 2>&1 | tee build.log
       - uses: actions/upload-artifact@v4
         with:
-          name: opengl-windows-arm64
+          name: opengl-windows-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
       - name: Report errors
         if: failure()
-        run: bash .github/scripts/report.sh "OpenGL arm64" build.log
+        run: bash .github/scripts/report.sh "OpenGL ${{ matrix.arch }}" build.log
 
   opengl-check:
-    name: OpenGL load and draw on Windows ARM64 (software)
+    name: OpenGL load and draw on Windows ARM64 (software, ${{ matrix.arch }})
     needs: opengl
     runs-on: windows-11-arm
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ arm64, x64, x86 ]
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: opengl-windows-arm64
+          name: opengl-windows-${{ matrix.arch }}
       - name: Draw with softpipe and read the pixels back
         shell: pwsh
         run: |
-          [System.Runtime.InteropServices.NativeLibrary]::Load("$PWD\vulkan-1.dll") | Out-Null
           $env:GALLIUM_DRIVER = 'softpipe'
           $log = & .\glza.exe | Out-String
           $code = $LASTEXITCODE
@@ -356,7 +366,7 @@ jobs:
         run: |
           set -o pipefail
           python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py --mesa . --wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE \
-            --display --native-test-version 161 --out "$RUNNER_TEMP/erista-display" 2>&1 | tee build.log
+            --display --windows-tests --native-test-version 161 --out "$RUNNER_TEMP/erista-display" 2>&1 | tee build.log
           python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py --mesa . --wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE \
             --render --native-test-version 161 --out "$RUNNER_TEMP/erista-headless" 2>&1 | tee -a build.log
       - name: Collect
@@ -376,9 +386,29 @@ jobs:
           name: kmd-windows-arm64
           path: dist/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmd-tests-arm64
+          path: ${{ runner.temp }}/erista-display/*.exe
+          if-no-files-found: error
       - name: Report errors
         if: failure()
         run: bash .github/scripts/report.sh "KMD" build.log
+
+  kmd-test:
+    name: Erista driver host tests on Windows ARM64
+    needs: kmd
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kmd-tests-arm64
+      - name: Run the context test
+        shell: pwsh
+        run: |
+          & .\test-context.exe
+          if ($LASTEXITCODE) { throw "test-context.exe failed at line $LASTEXITCODE" }
 
   package:
     name: Erista 3D driver package
@@ -394,6 +424,10 @@ jobs:
           path: in
       - name: Assemble
         run: python .github/scripts/add-3d.py --root in --erista-package out
+      - name: Add the x64 forwarders and load probes
+        shell: pwsh
+        run: |
+          ./.github/scripts/make-arm64x.ps1 -Root out
       - name: Add OpenGL
         shell: bash
         run: |
@@ -412,8 +446,14 @@ jobs:
           mkdir -p split/install/opengl
           cp -r out/all out/install.cmd out/guard.ps1 out/confirm.cmd out/SwitchWOA-Test.cer split/install/
           cp out/opengl/vulkan-1.dll split/install/opengl/
+          cp -r out/loader split/install/
           cp -r out split/extras
-          rm -rf split/extras/all
+          rm -rf split/extras/all split/extras/loader
+      - uses: actions/upload-artifact@v4
+        with:
+          name: load-probe
+          path: probe/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: erista-3d
@@ -439,6 +479,17 @@ jobs:
           pattern: erista-3d*
           merge-multiple: true
           path: erista-3d
+      - uses: actions/download-artifact@v4
+        with:
+          name: load-probe
+          path: probe
       - name: Load
         shell: pwsh
-        run: ./.github/scripts/erista-load-check.ps1 -Root erista-3d
+        run: ./.github/scripts/erista-load-check.ps1 -Root erista-3d -Probe probe
+      - name: Stage the driver package
+        shell: pwsh
+        run: |
+          certutil -addstore -f Root erista-3d\SwitchWOA-Test.cer
+          certutil -addstore -f TrustedPublisher erista-3d\SwitchWOA-Test.cer
+          pnputil /add-driver erista-3d\all\tegragpurender.inf
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 3010) { throw "pnputil $LASTEXITCODE" }

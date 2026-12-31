@@ -11,6 +11,14 @@ ICD = "libvulkan_nouveau.dll"
 MANIFEST = "nvk_windows_icd.json"
 OPENGL = "libgallium_wgl.dll"
 STUB = r'"%13%\tegragpuno3d.dll"'
+D3DUMD = "TegraGpuD3DVk.dll"
+FORWARDED = {D3DUMD: "tgd3d-windows", ICD: "nvk-windows", OPENGL: "opengl-windows"}
+X86_MANIFEST = "nvk_windows_icd.x86.json"
+
+
+def suffixed(name, arch):
+    stem, extension = name.rsplit(".", 1)
+    return f"{stem}_{arch}.{extension}"
 
 
 def edit_once(text, pattern, replacement):
@@ -54,6 +62,46 @@ def assemble(root, stock, dest, artifact, umd, label, opengl=False):
     print(f"{label} package: {dest}")
 
 
+def add_emulation(root, dest):
+    for name, artifact in FORWARDED.items():
+        (dest / name).unlink()
+        for arch, folder in (("a64", "arm64"), ("x64", "x64"), ("x86", "x86")):
+            source = root / f"{artifact}-{folder}" / name
+            if not source.is_file():
+                raise SystemExit(f"missing {source}")
+            shutil.copyfile(source, dest / suffixed(name, arch))
+    manifest = (root / "nvk-windows-x86" / X86_MANIFEST).read_text()
+    if ICD not in manifest:
+        raise SystemExit(f"{ICD} not named in {X86_MANIFEST}")
+    (dest / X86_MANIFEST).write_text(manifest.replace(ICD, suffixed(ICD, "x86")))
+
+    inf = dest / "tegragpurender.inf"
+    text = inf.read_bytes().decode("utf-8")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    extra = [suffixed(name, arch) for name in FORWARDED for arch in ("a64", "x64", "x86")]
+    extra.append(X86_MANIFEST)
+    text = edit_once(text, r"^tegragpuno3d\.dll=1(?=\r?$)",
+                     lambda m: nl.join([m[0], *(f"{f}=1" for f in extra)]))
+    text = edit_once(text, r"^tegragpuno3d\.dll(?=\r?$)",
+                     lambda m: nl.join([m[0], *extra]))
+    d3d = rf'"%13%\{suffixed(D3DUMD, "x86")}"'
+    text = edit_once(text, r"^HKR,,VulkanDriverName,[^\r\n]*", lambda m: nl.join([
+        m[0],
+        f"HKR,,UserModeDriverNameWow,0x00010000,{STUB},{d3d},{d3d},{STUB}",
+        rf'HKR,,VulkanDriverNameWow,0x00000000,"%13%\{X86_MANIFEST}"',
+        rf'HKR,,OpenGLDriverNameWow,0x00000000,"%13%\{suffixed(OPENGL, "x86")}"',
+        "HKR,,OpenGLVersionWow,0x00010001,1",
+        "HKR,,OpenGLFlagsWow,0x00010001,1"]))
+    inf.write_bytes(text.encode("utf-8"))
+
+
+def add_loader(root, dest):
+    dest.mkdir()
+    for arch, folder in (("a64", "arm64"), ("x64", "x64"), ("x86", "x86")):
+        shutil.copyfile(root / f"opengl-windows-{folder}" / "vulkan-1.dll",
+                        dest / suffixed("vulkan-1.dll", arch))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
@@ -68,6 +116,8 @@ def main():
                                              ("tgd3d", *VARIANTS[0][1:])):
             assemble(root, kmd / "tegragpurender", out / folder, artifact, umd, label)
         assemble(root, kmd / "tegragpurender", out / "all", *VARIANTS[0][1:3], "3D+GL", True)
+        add_emulation(root, out / "all")
+        add_loader(root, out / "loader")
         assemble(root, kmd / "headless" / "tegragpurender", out / "headless", None, None, "NVK headless")
         for source, name in (("erista-install.cmd", "install.cmd"),
                              ("erista-guard.ps1", "guard.ps1"),
