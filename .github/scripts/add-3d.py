@@ -63,8 +63,11 @@ def main():
                                              ("tgd3d", *VARIANTS[0][1:])):
             assemble(root, kmd / "tegragpurender", out / folder, artifact, umd, label)
         assemble(root, kmd / "headless" / "tegragpurender", out / "headless", None, None, "NVK headless")
-        script = Path(__file__).with_name("erista-install.cmd").read_text().splitlines()
-        (out / "install.cmd").write_bytes(("\r\n".join(script) + "\r\n").encode("utf-8"))
+        for source, name in (("erista-install.cmd", "install.cmd"),
+                             ("erista-guard.ps1", "guard.ps1"),
+                             ("erista-confirm.cmd", "confirm.cmd")):
+            script = Path(__file__).with_name(source).read_text().splitlines()
+            (out / name).write_bytes(("\r\n".join(script) + "\r\n").encode("utf-8"))
         return
     for folder, artifact, umd, label in VARIANTS:
         for base in (kmd, kmd / "erista"):

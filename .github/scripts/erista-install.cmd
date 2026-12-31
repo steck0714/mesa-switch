@@ -1,11 +1,22 @@
 @echo off
 net session >nul 2>&1 || (echo Run as administrator & exit /b 1)
-if "%~1"=="" (echo Usage: install.cmd headless^|nvk^|d3d10^|tgd3d & exit /b 1)
-if not exist "%~dp0%~1\tegragpurender.inf" (echo Usage: install.cmd headless^|nvk^|d3d10^|tgd3d & exit /b 1)
+if "%~1"=="" goto :usage
+if not exist "%~dp0%~1\tegragpurender.inf" goto :usage
 certutil -addstore -f Root "%~dp0SwitchWOA-Test.cer" || exit /b 1
 certutil -addstore -f TrustedPublisher "%~dp0SwitchWOA-Test.cer" || exit /b 1
 bcdedit /set testsigning on || exit /b 1
+if /i "%~1"=="d3d10" if not exist "%SystemRoot%\System32\vulkan-1.dll" (copy "%~dp0opengl\vulkan-1.dll" "%SystemRoot%\System32\" || exit /b 1)
+reg delete HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\AllowNativeBoot /f >nul 2>&1
+schtasks /delete /tn TegraGpuGuard /f >nul 2>&1
 powershell -NoProfile -Command "Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -like '*\tegragpurender.inf' } | ForEach-Object { pnputil /delete-driver $_.Driver /uninstall /force }"
 pnputil /add-driver "%~dp0%~1\tegragpurender.inf" /install
-reg add HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\AllowNativeBoot /f
-echo Reboot Windows now.
+if /i "%~1"=="headless" goto :allow
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0guard.ps1" -Register || (echo Guard was not registered. The GPU stays disabled. & exit /b 1)
+:allow
+reg add HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\AllowNativeBoot /f || exit /b 1
+echo Reboot Windows now (Restart, not Shut down).
+if /i not "%~1"=="headless" echo If the desktop appears, run confirm.cmd within 5 minutes. Otherwise the GPU is disabled and Windows restarts.
+exit /b 0
+:usage
+echo Usage: install.cmd tgd3d^|d3d10^|nvk^|headless
+exit /b 1
