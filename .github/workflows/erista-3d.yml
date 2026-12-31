@@ -268,7 +268,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: steck0714/W4T-Windows-Drivers
-          ref: 2f3055b
+          ref: 2f3055b5fb007c053b3f977fe8574f181c98c1e2
           path: w4t
           sparse-checkout: drivers/t210-icosa/drivers/SwitchGpu/vktest
       - name: Install host packages
