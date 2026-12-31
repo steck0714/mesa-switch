@@ -1,7 +1,7 @@
 @echo off
 net session >nul 2>&1 || (echo Run as administrator & exit /b 1)
-if "%~1"=="" (echo Usage: install.cmd nvk^|d3d10^|tgd3d & exit /b 1)
-if not exist "%~dp0%~1\tegragpurender.inf" (echo Usage: install.cmd nvk^|d3d10^|tgd3d & exit /b 1)
+if "%~1"=="" (echo Usage: install.cmd headless^|nvk^|d3d10^|tgd3d & exit /b 1)
+if not exist "%~dp0%~1\tegragpurender.inf" (echo Usage: install.cmd headless^|nvk^|d3d10^|tgd3d & exit /b 1)
 certutil -addstore -f Root "%~dp0SwitchWOA-Test.cer" || exit /b 1
 certutil -addstore -f TrustedPublisher "%~dp0SwitchWOA-Test.cer" || exit /b 1
 bcdedit /set testsigning on || exit /b 1

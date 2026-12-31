@@ -357,6 +357,8 @@ jobs:
           set -o pipefail
           python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py --mesa . --wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE \
             --display --native-test-version 161 --out "$RUNNER_TEMP/erista-display" 2>&1 | tee build.log
+          python3 tegra-x1-wddm/erista/TegraGpu/tools/build.py --mesa . --wdk-include $WDK_INCLUDE --sdk-include $SDK_INCLUDE \
+            --render --native-test-version 161 --out "$RUNNER_TEMP/erista-headless" 2>&1 | tee -a build.log
       - name: Collect
         run: |
           mkdir -p dist
@@ -364,6 +366,11 @@ jobs:
           rev=$((1000 + GITHUB_RUN_NUMBER))
           sed -i -E "s#^DriverVer[ \t]*=[^\r]*#DriverVer=$(date -u +%m/%d/%Y),0.1.0.$rev#" dist/tegragpurender/tegragpurender.inf
           grep "^DriverVer=.*,0.1.0.$rev" dist/tegragpurender/tegragpurender.inf
+          mkdir dist/headless
+          cp -R "$RUNNER_TEMP/erista-headless/kit/tegragpurender" dist/headless/
+          sed -i -E "s#^DriverVer[ \t]*=[^\r]*#DriverVer=$(date -u +%m/%d/%Y),0.1.0.$rev#" dist/headless/tegragpurender/tegragpurender.inf
+          grep "^DriverVer=.*,0.1.0.$rev" dist/headless/tegragpurender/tegragpurender.inf
+          grep "^Class=ComputeAccelerator" dist/headless/tegragpurender/tegragpurender.inf
       - uses: actions/upload-artifact@v4
         with:
           name: kmd-windows-arm64
