@@ -7,7 +7,7 @@ for %%F in (NETB_img fecs gpccs nv_acr_ucode_prod pmu_bl gpmu_ucode_image gpmu_u
 if defined FWMISS (echo Put the GPU firmware in place first: fwfetch, Install-FwFetchStartup.ps1 -Profile erista -GpuDir auto. Nothing was changed. & exit /b 1)
 certutil -addstore -f Root "%~dp0SwitchWOA-Test.cer" || exit /b 1
 certutil -addstore -f TrustedPublisher "%~dp0SwitchWOA-Test.cer" || exit /b 1
-bcdedit /set testsigning on || exit /b 1
+reg query HKLM\SYSTEM\CurrentControlSet\Control /v SystemStartOptions | findstr /i TESTSIGNING >nul || bcdedit /set testsigning on || (echo Test signing is off. Turn it on in the BCD from another PC. Nothing was installed. & exit /b 1)
 set NEEDLOADER=
 if /i "%~1"=="d3d10" set NEEDLOADER=1
 if /i "%~1"=="all" set NEEDLOADER=1
