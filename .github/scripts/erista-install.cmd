@@ -8,7 +8,10 @@ if defined FWMISS (echo Put the GPU firmware in place first: fwfetch, Install-Fw
 certutil -addstore -f Root "%~dp0SwitchWOA-Test.cer" || exit /b 1
 certutil -addstore -f TrustedPublisher "%~dp0SwitchWOA-Test.cer" || exit /b 1
 bcdedit /set testsigning on || exit /b 1
-if /i "%~1"=="d3d10" if not exist "%SystemRoot%\System32\vulkan-1.dll" (copy "%~dp0opengl\vulkan-1.dll" "%SystemRoot%\System32\" || exit /b 1)
+set NEEDLOADER=
+if /i "%~1"=="d3d10" set NEEDLOADER=1
+if /i "%~1"=="all" set NEEDLOADER=1
+if defined NEEDLOADER if not exist "%SystemRoot%\System32\vulkan-1.dll" (copy "%~dp0opengl\vulkan-1.dll" "%SystemRoot%\System32\" || exit /b 1)
 reg delete HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\AllowNativeBoot /f >nul 2>&1
 schtasks /delete /tn TegraGpuGuard /f >nul 2>&1
 powershell -NoProfile -Command "Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -like '*\tegragpurender.inf' } | ForEach-Object { pnputil /delete-driver $_.Driver /uninstall /force }"
@@ -21,5 +24,5 @@ echo Reboot Windows now (Restart, not Shut down).
 if /i not "%~1"=="headless" echo If the desktop appears, run confirm.cmd within 5 minutes. Otherwise the GPU is disabled and Windows restarts.
 exit /b 0
 :usage
-echo Usage: install.cmd tgd3d^|d3d10^|nvk^|headless
+echo Usage: install.cmd all^|tgd3d^|d3d10^|nvk^|headless
 exit /b 1
