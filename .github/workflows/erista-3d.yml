@@ -424,7 +424,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p split/install/opengl
-          cp -r out/all out/install.cmd out/guard.ps1 out/confirm.cmd out/SwitchWOA-Test.cer split/install/
+          cp -r out/all out/install.cmd out/guard.ps1 out/confirm.cmd out/diagnose.cmd out/tgd3d-runtime-check.exe out/SwitchWOA-Test.cer split/install/
           cp out/opengl/vulkan-1.dll split/install/opengl/
           cp -r out/loader split/install/
           cp -r out split/extras
@@ -466,6 +466,11 @@ jobs:
       - name: Load
         shell: pwsh
         run: ./.github/scripts/erista-load-check.ps1 -Root erista-3d -Probe probe
+      - name: Run the D3D11 device check on WARP
+        shell: pwsh
+        run: |
+          .\erista-3d\tgd3d-runtime-check.exe --warp --feature-levels
+          if ($LASTEXITCODE) { throw "tgd3d-runtime-check $LASTEXITCODE" }
       - name: Stage the driver package
         shell: pwsh
         run: |

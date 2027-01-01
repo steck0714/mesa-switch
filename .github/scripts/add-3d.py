@@ -118,10 +118,13 @@ def main():
         assemble(root, kmd / "tegragpurender", out / "all", *VARIANTS[0][1:3], "3D+GL", True)
         add_emulation(root, out / "all")
         add_loader(root, out / "loader")
+        shutil.copyfile(root / "tgd3d-windows-arm64" / "tgd3d-runtime-check.exe",
+                        out / "tgd3d-runtime-check.exe")
         assemble(root, kmd / "headless" / "tegragpurender", out / "headless", None, None, "NVK headless")
         for source, name in (("erista-install.cmd", "install.cmd"),
                              ("erista-guard.ps1", "guard.ps1"),
-                             ("erista-confirm.cmd", "confirm.cmd")):
+                             ("erista-confirm.cmd", "confirm.cmd"),
+                             ("erista-diagnose.cmd", "diagnose.cmd")):
             script = Path(__file__).with_name(source).read_text().splitlines()
             (out / name).write_bytes(("\r\n".join(script) + "\r\n").encode("utf-8"))
         return
