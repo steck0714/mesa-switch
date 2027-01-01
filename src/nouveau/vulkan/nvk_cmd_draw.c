@@ -5802,7 +5802,7 @@ nvk_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
-   if (unlikely(!instanceCount))
+   if (unlikely(!instanceCount || !vertexStride))
       return;
 
    nvk_cmd_flush_gfx_state(cmd);

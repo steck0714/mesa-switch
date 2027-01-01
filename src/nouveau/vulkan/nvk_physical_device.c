@@ -124,6 +124,8 @@ nvk_has_astc(const struct nv_device_info *info)
    return info->type == NV_DEVICE_TYPE_SOC && info->cls_eng3d >= KEPLER_C;
 }
 
+#define NVK_DESCRIPTOR_BUFFER_MIN_CLS (DETECT_OS_WINDOWS ? TURING_A : MAXWELL_A)
+
 static void
 nvk_get_device_extensions(const struct nvk_instance *instance,
                           const struct nv_device_info *info,
@@ -264,7 +266,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
       .EXT_depth_range_unrestricted = info->cls_eng3d >= VOLTA_A,
-      .EXT_descriptor_buffer = info->cls_eng3d >= MAXWELL_A,
+      .EXT_descriptor_buffer = info->cls_eng3d >= NVK_DESCRIPTOR_BUFFER_MIN_CLS,
       .EXT_descriptor_indexing = true,
       .EXT_device_generated_commands = !DETECT_OS_WINDOWS && info->cls_eng3d >= MAXWELL_B,
       .EXT_discard_rectangles = true,
@@ -679,14 +681,14 @@ nvk_get_device_features(const struct nv_device_info *info,
       .depthClipEnable = true,
 
       /* VK_EXT_descriptor_buffer */
-      .descriptorBuffer = info->cls_eng3d >= MAXWELL_A,
+      .descriptorBuffer = info->cls_eng3d >= NVK_DESCRIPTOR_BUFFER_MIN_CLS,
       /*
        * CaptureReplay is disabled until we fix
        * https://gitlab.freedesktop.org/mesa/mesa/-/issues/14518
        */
       .descriptorBufferCaptureReplay = false, /* info->cls_eng3d >= MAXWELL_A, */
-      .descriptorBufferImageLayoutIgnored = info->cls_eng3d >= MAXWELL_A,
-      .descriptorBufferPushDescriptors = info->cls_eng3d >= MAXWELL_A,
+      .descriptorBufferImageLayoutIgnored = info->cls_eng3d >= NVK_DESCRIPTOR_BUFFER_MIN_CLS,
+      .descriptorBufferPushDescriptors = info->cls_eng3d >= NVK_DESCRIPTOR_BUFFER_MIN_CLS,
 
       /* VK_EXT_device_generated_commands
        *
